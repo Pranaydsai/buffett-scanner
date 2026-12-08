@@ -23,7 +23,8 @@ def load(symbol):
 
 def run_one(sym, cfg):
     try:
-        return bc.analyze(sym, load(sym), cfg)
+        r = bc.analyze(sym, load(sym), cfg)
+        return r if r else {"error": f"{sym}: Yahoo returned too little data (price or statements missing)"}
     except Exception as e:  # keep scanning even if one company fails
         return {"error": f"{sym}: {e}"}
 
@@ -58,6 +59,7 @@ if go:
     bar.empty()
     st.session_state["results"] = {r["symbol"]: r for r in results}
     st.session_state["errors"] = errors
+    st.session_state["scanned"] = len(syms)
 
 res = st.session_state.get("results", {})
 # ------------------------------------------------------------------ watchlist auto-check
@@ -74,8 +76,14 @@ tab1, tab2, tab3 = st.tabs(["📋 Scan results", "🔎 Company report", "⭐ Wat
 
 # ------------------------------------------------------------------ tab 1
 with tab1:
-    if not res:
-        st.info("Press **SCAN NOW** in the left panel to begin.")
+    if not res and st.session_state.get("scanned"):
+        st.error(f"The scan finished but none of the {st.session_state['scanned']} companies could be loaded. "
+                 "This usually means Yahoo Finance is blocking or limiting the server. Details below.")
+        for e in st.session_state.get("errors", [])[:8]:
+            st.code(e)
+        st.info("Open **Connection test** at the bottom of this tab and send me what it shows.")
+    elif not res:
+        st.info("Press the red **SCAN NOW** button to begin.")
     else:
         rows = []
         for r in res.values():
@@ -107,6 +115,19 @@ with tab1:
         if st.session_state.get("errors"):
             with st.expander(f"{len(st.session_state['errors'])} companies could not be loaded"):
                 st.write("\n".join(st.session_state["errors"]))
+
+    with st.expander("🩺 Connection test (use if results are empty)"):
+        if st.button("Test Yahoo Finance"):
+            import traceback
+            import yfinance as yf
+            try:
+                st.write("yfinance version:", yf.__version__)
+                t = yf.Ticker("RELIANCE.NS")
+                inf = t.info
+                st.write({k: inf.get(k) for k in ["longName", "currentPrice", "marketCap"]})
+                st.write("Financial statement rows:", len(t.financials))
+            except Exception:
+                st.code(traceback.format_exc())
 
 # ------------------------------------------------------------------ tab 2
 with tab2:

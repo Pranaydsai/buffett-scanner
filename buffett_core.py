@@ -77,10 +77,30 @@ def normalize_symbol(s):
 
 
 def fetch(symbol):
-    """Download everything we need for one company."""
+    """Download everything we need for one company (retries because Yahoo is flaky)."""
+    import time
     import yfinance as yf  # imported here so the core can be tested offline
-    t = yf.Ticker(symbol)
-    return dict(info=t.info or {}, fin=t.financials, bs=t.balance_sheet, cf=t.cashflow)
+    last_err = None
+    for attempt in range(3):
+        try:
+            t = yf.Ticker(symbol)
+            info = dict(t.info or {})
+            if not (info.get("currentPrice") or info.get("regularMarketPrice")):
+                try:  # fallback: lighter endpoint
+                    fi = t.fast_info
+                    info["currentPrice"] = fi["last_price"]
+                    info["marketCap"] = info.get("marketCap") or fi["market_cap"]
+                    info["sharesOutstanding"] = info.get("sharesOutstanding") or fi["shares"]
+                except Exception:
+                    pass
+            fin, bs, cf = t.financials, t.balance_sheet, t.cashflow
+            if fin is None or getattr(fin, "empty", True):
+                raise ValueError("Yahoo returned no financial statements")
+            return dict(info=info, fin=fin, bs=bs, cf=cf)
+        except Exception as e:
+            last_err = e
+            time.sleep(1.5 * (attempt + 1))
+    raise RuntimeError(f"{type(last_err).__name__}: {last_err}")
 
 
 # --------------------------------------------------------------------------- valuation
