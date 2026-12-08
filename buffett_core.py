@@ -166,8 +166,10 @@ def bank_fair_value(roe, bvps, c):
 # --------------------------------------------------------------------------- main analysis
 
 
-def analyze(symbol, d, cfg=None):
+def analyze(symbol, d, cfg=None, overrides=None):
     c = {**DEFAULTS, **(cfg or {})}
+    ov = overrides or {}
+    sens, implied = {}, None
     info, fin, bs, cf = d.get("info", {}), d.get("fin"), d.get("bs"), d.get("cf")
 
     price = info.get("currentPrice") or info.get("regularMarketPrice")
@@ -223,21 +225,32 @@ def analyze(symbol, d, cfg=None):
         roa_s = (ni / assets).dropna()
         roa_avg = float(roa_s.mean()) if len(roa_s) else np.nan
         lev = tot_assets / net_worth if net_worth > 0 else np.nan
+        gnpa = ov.get("gnpa")
+        # Lenders: 75 points from Yahoo-visible numbers + 25 points for asset quality (needs the NSE filing)
         q = (
-            _pts(roe_avg, [0.08, 0.14, 0.20], [5, 20, 30])
-            + _pts(roa_avg, [0.004, 0.01, 0.02], [3, 15, 25])
-            + _pts(ni_cagr, [0.05, 0.12, 0.22], [4, 14, 20])
-            + (10 if profit_years == len(ni) and len(ni) >= 3 else 3)
+            _pts(roe_avg, [0.08, 0.14, 0.20], [4, 15, 25])
+            + _pts(roa_avg, [0.004, 0.01, 0.02], [2, 9, 15])
+            + _pts(ni_cagr, [0.05, 0.12, 0.22], [3, 10, 15])
+            + (5 if profit_years == len(ni) and len(ni) >= 3 else 2)
             + _pts(lev, [6, 10, 16], [10, 7, 2])
-            + _pts(insiders, [0.1, 0.3, 0.55], [1, 3, 5])
+            + _pts(insiders, [0.1, 0.3, 0.55], [1, 2.5, 5])
         )
+        # no NPA entered -> rescale the 75 visible points to 100 so lenders still rank fairly (tier is capped at 'Good')
+        q = q * 100 / 75 if gnpa is None else q + _pts(gnpa, [1, 2, 3, 4, 6], [25, 20, 12, 6, 0])
         bvps = net_worth / shares
         fair = bank_fair_value(roe_avg, bvps, c)
+        sens = {f"If its lasting ROE is {r * 100:.0f}%": bank_fair_value(r, bvps, {**c, "bank_roe_cap": 1.0})
+                for r in (0.12, 0.16, 0.20, 0.25)}
+        implied = c["bank_growth"] + (price / bvps) * (c["bank_coe"] - c["bank_growth"])
         chk(roe_avg >= 0.14, f"Earns {_pct(roe_avg)} on shareholders' money (good ≥14%)", f"Return on equity only {_pct(roe_avg)} (want ≥14%)")
         chk(roa_avg >= 0.01, f"Earns {_pct(roa_avg)} on its total assets (good ≥1%)", f"Return on assets only {_pct(roa_avg)} (want ≥1%)", warn=True)
         chk(ni_cagr >= 0.12, f"Profit growing {_pct(ni_cagr)} a year", f"Profit growth {_pct(ni_cagr)} is below 12%", warn=True)
         chk(profit_years == len(ni), "Made a profit in every year available", "Had a loss-making year")
         chk(lev <= 12, f"Leverage ₹{lev:.1f} of assets per ₹1 of own money (reasonable)", f"Leverage {lev:.1f}x is high", warn=True)
+        if gnpa is None:
+            checks.append(("❔", "Gross NPA (bad loans) NOT checked. Enter it from the latest NSE results filing to complete the score"))
+        else:
+            chk(gnpa <= 3, f"Gross NPA {gnpa:.2f}% (comfortable at ≤3%)", f"Gross NPA {gnpa:.2f}% is above 3%: asset quality is a concern", warn=gnpa <= 5)
         brand_note = "Banks/NBFCs build trust and franchise rather than product brands. Look at ROE/ROA consistency instead."
         brand = None
         if pb == pb and pb > 4 * max(roe_avg, 0.05) / 0.14:
@@ -269,6 +282,9 @@ def analyze(symbol, d, cfg=None):
         )
         growth = ni_cagr if not pd.isna(ni_cagr) else (rev_cagr if not pd.isna(rev_cagr) else 0.05)
         fair = dcf_fair_value(_last(ni), growth, shares, c) if _last(ni) > 0 else 0.0
+        if _last(ni) > 0:
+            sens = {f"If you need {dr * 100:.0f}% a year": dcf_fair_value(_last(ni), growth, shares, {**c, "discount": dr})
+                    for dr in (0.10, 0.12, 0.14)}
 
         chk(roce_avg >= 0.15, f"Earns {_pct(roce_avg)} on capital employed (good ≥15%)", f"Return on capital only {_pct(roce_avg)} (want ≥15%)")
         chk(de <= 0.5, f"Low debt (₹{de:.2f} debt per ₹1 of own money)", f"Debt is {de:.2f}x equity", warn=de <= 1)
@@ -306,6 +322,8 @@ def analyze(symbol, d, cfg=None):
 
     q = round(min(q, 100), 1)
     tier = "Wonderful" if q >= 75 else ("Good" if q >= 60 else "Weak")
+    if is_fin and tier == "Wonderful" and (ov.get("gnpa") is None or ov["gnpa"] > 3):
+        tier = "Good"  # a lender cannot be 'Wonderful' until bad-loan levels are confirmed at <=3%
     buy_below = fair * (1 - c["mos_buy"])
     exit_above = fair * (1 + c["exit_premium"])
     if pe and pe > 45:
@@ -354,5 +372,7 @@ def analyze(symbol, d, cfg=None):
         w52_low=info.get("fiftyTwoWeekLow"), w52_high=info.get("fiftyTwoWeekHigh"),
         dividend_yield=info.get("dividendYield"),
         checks=checks, exit_flags=exit_flags, summary=summary, history=hist, extra=extra,
-        years_of_data=len(ni),
+        years_of_data=len(ni), sens=sens, implied_roe=implied, gnpa=ov.get("gnpa"),
+        latest_fy=str(ni.index[-1].date()) if hasattr(ni.index[-1], "date") else str(ni.index[-1]),
+        data_age_months=(pd.Timestamp.today() - ni.index[-1]).days / 30.4 if hasattr(ni.index[-1], "date") else np.nan,
     )

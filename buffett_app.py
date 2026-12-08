@@ -5,6 +5,7 @@ import pandas as pd
 import streamlit as st
 
 import buffett_core as bc
+import buffett_universe as uni
 import buffett_watchlist as wl
 
 st.set_page_config(page_title="Buffett Scanner India", page_icon="🏛️", layout="wide", initial_sidebar_state="collapsed")
@@ -21,9 +22,9 @@ def load(symbol):
     return bc.fetch(symbol)
 
 
-def run_one(sym, cfg):
+def run_one(sym, cfg, overrides=None):
     try:
-        r = bc.analyze(sym, load(sym), cfg)
+        r = bc.analyze(sym, load(sym), cfg, overrides)
         return r if r else {"error": f"{sym}: Yahoo returned too little data (price or statements missing)"}
     except Exception as e:  # keep scanning even if one company fails
         return {"error": f"{sym}: {e}"}
@@ -32,34 +33,89 @@ def run_one(sym, cfg):
 # ------------------------------------------------------------------ sidebar
 st.sidebar.title("🏛️ Buffett Scanner")
 st.sidebar.caption("Wonderful company at a fair price")
-universe = st.sidebar.text_area("Companies to scan (NSE symbols)", DEFAULT_UNIVERSE, height=200)
-with st.sidebar.expander("Settings (optional)"):
+with st.sidebar.expander("Settings (optional)", expanded=True):
     req = st.slider("Your required yearly return %", 10, 18, 12)
     mos = st.slider("Safety cushion to buy %", 10, 40, 25)
     exit_p = st.slider("Exit when price is above fair value by %", 10, 60, 30)
 cfg = dict(discount=req / 100, mos_buy=mos / 100, exit_premium=exit_p / 100)
-go = st.sidebar.button("🔍 SCAN NOW", type="primary", use_container_width=True)
 
 st.title("🏛️ Buffett Scanner · India")
-go = st.button("🔍 SCAN NOW", type="primary", use_container_width=True, key="scan_main") or go
-st.write("Click **SCAN NOW**. Companies are scored on business quality, then valued. "
-         "🟢 = wonderful business at a good price.")
 
-if go:
-    syms = [bc.normalize_symbol(s) for s in universe.replace(",", " ").split() if s.strip()]
-    results, errors = [], []
+
+# ------------------------------------------------------------------ what to scan
+@st.cache_data(ttl=24 * 3600, show_spinner=False)
+def official_list(name):
+    return uni.download(name)
+
+
+def resolve_universe(choice, my_list, upload):
+    """-> (symbols, {symbol: industry}, note)"""
+    try:
+        if choice.startswith("Nifty 500 (official"):
+            df, url = official_list("Nifty 500")
+        elif choice.startswith("Nifty 500 + Microcap"):
+            a_, url = official_list("Nifty 500")
+            b_, _ = official_list("Nifty Microcap 250")
+            df = pd.concat([a_, b_]).drop_duplicates("Symbol")
+        elif choice == "Upload an NSE index CSV":
+            if upload is None:
+                return [], {}, "Upload a CSV to continue."
+            df, url = uni.parse_constituents(upload.getvalue()), "your uploaded file"
+        else:
+            raw = [x for x in my_list.replace(",", " ").split() if x.strip()]
+            return [bc.normalize_symbol(x) for x in raw], {}, f"{len(raw)} companies from your own list."
+        inds = list(df["Industry"]) if "Industry" in df.columns else [""] * len(df)
+        syms_ = [bc.normalize_symbol(x) for x in df["Symbol"]]
+        return syms_, dict(zip(syms_, inds)), f"{len(df)} companies from the official NSE list ({url})."
+    except Exception as e:
+        raw = DEFAULT_UNIVERSE.split()
+        return ([bc.normalize_symbol(x) for x in raw], {},
+                f"⚠️ Could not load the official NSE list ({e}). Using the built-in {len(raw)} large companies instead. "
+                "Tip: choose 'Upload an NSE index CSV' and upload the Nifty 500 list downloaded from nseindia.com.")
+
+
+with st.expander("📚 What to scan", expanded=not st.session_state.get("results")):
+    choice = st.radio("Universe", ["Nifty 500 (official NSE list)", "Nifty 500 + Microcap 250 (~750)",
+                                   "My own list", "Upload an NSE index CSV"], index=0)
+    my_list = st.text_area("NSE symbols", DEFAULT_UNIVERSE, height=120) if choice == "My own list" else ""
+    upload = st.file_uploader("NSE index CSV (columns: Company Name, Industry, Symbol, Series, ISIN Code)",
+                              type="csv") if choice == "Upload an NSE index CSV" else None
+    batch = st.select_slider("Companies per click (smaller = gentler on Yahoo, fewer failures)",
+                             options=[50, 100, 150, 200, 300, 500], value=100)
+syms, ind_map, note = resolve_universe(choice, my_list, upload)
+st.caption(note)
+
+ukey = f"{choice}|{len(syms)}"
+if st.session_state.get("ukey") != ukey:   # universe changed: start fresh
+    st.session_state.update(ukey=ukey, results={}, errors=[], done=set(), scanned=0)
+done = st.session_state["done"]
+pending = [x for x in syms if x not in done]
+if not syms:
+    label = "🔍 SCAN NOW"
+elif not done:
+    label = f"🔍 SCAN NOW ({min(batch, len(pending))} of {len(syms)} companies)"
+elif pending:
+    label = f"▶️ SCAN NEXT {min(batch, len(pending))}   ({len(done)} of {len(syms)} done)"
+else:
+    label = f"✅ All {len(syms)} companies scanned"
+go = st.button(label, type="primary", use_container_width=True, disabled=not pending)
+st.write("Companies are scored on business quality, then valued. 🟢 = wonderful business at a good price. "
+         "Each batch takes about 1–3 minutes; click again to continue until everything is scanned.")
+
+if go and pending:
+    todo = pending[:batch]
     bar = st.progress(0.0, text="Downloading company data…")
-    with ThreadPoolExecutor(max_workers=6) as ex:
-        for i, r in enumerate(ex.map(lambda s: run_one(s, cfg), syms), 1):
-            bar.progress(i / len(syms), text=f"Analysed {i} of {len(syms)}")
+    with ThreadPoolExecutor(max_workers=4) as ex:
+        for i, (sym_, r) in enumerate(zip(todo, ex.map(lambda x: run_one(x, cfg), todo)), 1):
+            bar.progress(i / len(todo), text=f"Analysed {i} of {len(todo)} in this batch")
+            done.add(sym_)
             if r and "error" in r:
-                errors.append(r["error"])
+                st.session_state["errors"].append(r["error"])
             elif r:
-                results.append(r)
+                st.session_state["results"][r["symbol"]] = r
     bar.empty()
-    st.session_state["results"] = {r["symbol"]: r for r in results}
-    st.session_state["errors"] = errors
-    st.session_state["scanned"] = len(syms)
+    st.session_state["scanned"] = len(done)
+    st.rerun()
 
 res = st.session_state.get("results", {})
 # ------------------------------------------------------------------ watchlist auto-check
@@ -89,10 +145,11 @@ with tab1:
         for r in res.values():
             rows.append({
                 "Company": r["name"], "Symbol": r["symbol"].replace(".NS", ""),
+                "Industry (NSE)": ind_map.get(r["symbol"]) or r["industry"],
                 "Price ₹": round(r["price"], 1), "Fair value ₹": round(r["fair"], 1),
                 "Buy below ₹": round(r["buy_below"], 1), "Exit above ₹": round(r["exit_above"], 1),
                 "Upside %": round(r["upside"] * 100, 0) if r["upside"] == r["upside"] else None,
-                "Quality /100": r["quality"], "Verdict": r["verdict"],
+                "Quality /100": r["quality"], "Verdict": r["verdict"], "Data to": r["latest_fy"],
             })
         df = pd.DataFrame(rows)
         order = {"🟢": 0, "🟡": 1, "🟠": 2, "🔴": 3, "⚫": 4}
@@ -103,8 +160,13 @@ with tab1:
         c1.metric("Companies scanned", len(df))
         c2.metric("🟢 In buy zone", int(buys))
         c3.metric("🔴 Expensive", int((df["Verdict"].str[0] == "🔴").sum()))
-        st.dataframe(df, use_container_width=True, hide_index=True, height=560)
-        st.download_button("⬇️ Download results (CSV)", df.to_csv(index=False), "buffett_scan.csv")
+        view = st.radio("Show", ["🟢🟡 Best opportunities only", "Everything scanned"], horizontal=True)
+        shown = df[df["Verdict"].str[0].isin(["🟢", "🟡"])] if view.startswith("🟢") else df
+        if shown.empty:
+            st.info("No company is in the buy or fair-price zone in this batch. Choose 'Everything scanned' to see all.")
+        else:
+            st.dataframe(shown, use_container_width=True, hide_index=True, height=560)
+        st.download_button("⬇️ Download all results (CSV)", df.to_csv(index=False), "buffett_scan.csv")
         cands = [f"{r['name']} ({k.replace('.NS', '')})" for k, r in res.items() if r["tier"] != "Weak"]
         add_pick = st.multiselect("⭐ Add to watchlist (good businesses only)", cands)
         if st.button("Add selected to watchlist") and add_pick:
@@ -147,11 +209,22 @@ with tab2:
     elif pick:
         rep = res[pick.split("(")[-1].rstrip(")")]
 
+    if rep and rep.get("is_financial"):
+        g = st.number_input("🏦 Gross NPA % (bad loans) from the latest NSE results filing. 0 = not entered",
+                            min_value=0.0, max_value=30.0, value=0.0, step=0.1, key=f"gnpa_{rep['symbol']}",
+                            help="Lenders can only be rated 'Wonderful' after you confirm bad loans are 3% or lower.")
+        if g > 0:
+            rep = bc.analyze(rep["symbol"], load(rep["symbol"]), cfg, {"gnpa": g}) or rep
+
     if rep:
         st.header(rep["name"])
         st.caption(f"{rep['sector']} · {rep['industry']} · {rep['model']}")
         st.subheader(rep["verdict"])
         st.write(rep["summary"])
+        if rep["data_age_months"] == rep["data_age_months"] and rep["data_age_months"] > 8:
+            st.warning(f"⏳ The yearly figures here are for the year ended {rep['latest_fy']} "
+                       f"({rep['data_age_months']:.0f} months ago). Quarterly results declared since then are NOT included, "
+                       "so check the latest quarterly filing on NSE (links at the bottom).")
         if st.button("⭐ Add to watchlist", key="add_rep"):
             wl.add(rep["symbol"])
             st.session_state.pop("wl_status", None)
@@ -166,6 +239,17 @@ with tab2:
         e.metric("Quality", f"{rep['quality']}/100", rep["tier"])
         if rep["w52_low"] and rep["w52_high"]:
             st.caption(f"52-week range: ₹{rep['w52_low']:,.0f} – ₹{rep['w52_high']:,.0f}")
+        if rep["sens"]:
+            st.markdown("### 🎚️ How sure is this fair value?")
+            st.caption("Fair value is an estimate. It moves a lot with the assumption you make, so look at the range, not one number.")
+            st.dataframe(pd.DataFrame({
+                "Assumption": list(rep["sens"].keys()),
+                "Fair value ₹": [round(v) for v in rep["sens"].values()],
+                "vs today's price": [f"{(v / rep['price'] - 1) * 100:+.0f}%" for v in rep["sens"].values()],
+            }), hide_index=True, use_container_width=True)
+        if rep["implied_roe"]:
+            st.info(f"At ₹{rep['price']:,.0f} the market is already pricing in a lasting return on equity of about "
+                    f"**{rep['implied_roe'] * 100:.0f}%**. Ask yourself: can this lender keep earning that?")
 
         st.markdown("### 🏦 What the company owns and owes (₹ Crore)")
         m = st.columns(5)
@@ -198,8 +282,29 @@ with tab2:
         if not rep["history"].empty:
             st.markdown("### 📈 Revenue and profit trend")
             st.bar_chart(rep["history"])
-        st.caption(f"Based on {rep['years_of_data']} years of data from Yahoo Finance. "
-                   "Cross-check against annual reports. Research tool, not investment advice.")
+        if rep["is_financial"]:
+            with st.expander("🏦 What this model cannot see for banks and lenders (check these on NSE)", expanded=True):
+                st.markdown("""
+- **Gross / Net NPA and Stage 2–3 loans**: bad loans can jump in one quarter, and the yearly data lags.
+- **Capital adequacy (CRAR / Tier-1)**: how much cushion the lender has before it must raise money.
+- **Cost of funds and borrowing mix**: a lender that borrows expensively earns less when rates move.
+- **Collateral and regulation**: for example gold price swings and new RBI rules for gold-loan lenders.
+- **Loan growth quality**: very fast growth can hide future losses.
+""")
+        st.markdown("### 🔎 Verify with official sources")
+        sym_nse = rep["symbol"].replace(".NS", "").replace(".BO", "")
+        st.markdown(f"""
+- [NSE live quote and price history](https://www.nseindia.com/get-quote/equity?symbol={sym_nse})
+- [NSE: this company's financial results filings](https://www.nseindia.com/companies-listing/corporate-filings-financial-results?symbol={sym_nse})
+- [NSE: all corporate announcements](https://www.nseindia.com/companies-listing/corporate-filings-announcements?symbol={sym_nse})
+- [BSE corporate announcements](https://www.bseindia.com/corporates/ann.html)
+- [SEBI enforcement orders (check for action against the company or its promoters)](https://www.sebi.gov.in/enforcement/orders.html)
+- [Screener.in (built from exchange filings)](https://www.screener.in/company/{sym_nse}/consolidated/)
+""")
+        st.caption(f"📊 Data source: Yahoo Finance, a third-party aggregator. It is NOT taken directly from NSE or SEBI. "
+                   f"Based on {rep['years_of_data']} years of annual data (latest year ended {rep['latest_fy']}). "
+                   "The company list comes from NSE. Confirm numbers on the official links above before acting. "
+                   "Research tool, not investment advice.")
 
 # ------------------------------------------------------------------ tab 3
 with tab3:
