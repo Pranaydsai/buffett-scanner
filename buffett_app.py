@@ -117,15 +117,18 @@ with tab1:
                 st.write("\n".join(st.session_state["errors"]))
 
     with st.expander("🩺 Connection test (use if results are empty)"):
+        sym_t = st.text_input("Symbol to test", "RELIANCE", key="tsym")
         if st.button("Test Yahoo Finance"):
             import traceback
             import yfinance as yf
             try:
                 st.write("yfinance version:", yf.__version__)
-                t = yf.Ticker("RELIANCE.NS")
-                inf = t.info
-                st.write({k: inf.get(k) for k in ["longName", "currentPrice", "marketCap"]})
-                st.write("Financial statement rows:", len(t.financials))
+                d = bc.fetch(bc.normalize_symbol(sym_t))
+                i = d["info"]
+                st.write({k: i.get(k) for k in ["longName", "currentPrice", "marketCap", "sharesOutstanding", "sector"]})
+                st.write("Financial statement rows:", len(d["fin"]))
+                r = bc.analyze(bc.normalize_symbol(sym_t), d)
+                st.success("Analysis OK") if r else st.error("Analysis returned no result")
             except Exception:
                 st.code(traceback.format_exc())
 

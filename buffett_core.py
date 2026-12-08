@@ -77,25 +77,62 @@ def normalize_symbol(s):
 
 
 def fetch(symbol):
-    """Download everything we need for one company (retries because Yahoo is flaky)."""
+    """Download everything we need for one company.
+    Yahoo's 'info' endpoint is often blocked on cloud servers, so every missing piece
+    (price, shares, market cap, name, insider %) has a backup source."""
     import time
     import yfinance as yf  # imported here so the core can be tested offline
     last_err = None
     for attempt in range(3):
         try:
             t = yf.Ticker(symbol)
-            info = dict(t.info or {})
-            if not (info.get("currentPrice") or info.get("regularMarketPrice")):
-                try:  # fallback: lighter endpoint
+            info = {}
+            try:
+                info = dict(t.info or {})
+            except Exception:
+                pass
+            fin, bs, cf = t.financials, t.balance_sheet, t.cashflow
+            if fin is None or getattr(fin, "empty", True):
+                raise ValueError("Yahoo returned no financial statements")
+
+            price = info.get("currentPrice") or info.get("regularMarketPrice")
+            if not price:
+                try:
                     fi = t.fast_info
-                    info["currentPrice"] = fi["last_price"]
+                    price = fi["last_price"]
+                    info["fiftyTwoWeekLow"] = info.get("fiftyTwoWeekLow") or fi["year_low"]
+                    info["fiftyTwoWeekHigh"] = info.get("fiftyTwoWeekHigh") or fi["year_high"]
                     info["marketCap"] = info.get("marketCap") or fi["market_cap"]
                     info["sharesOutstanding"] = info.get("sharesOutstanding") or fi["shares"]
                 except Exception:
                     pass
-            fin, bs, cf = t.financials, t.balance_sheet, t.cashflow
-            if fin is None or getattr(fin, "empty", True):
-                raise ValueError("Yahoo returned no financial statements")
+            if not price:
+                h = t.history(period="5d")
+                if len(h):
+                    price = float(h["Close"].iloc[-1])
+            if not price:
+                raise ValueError("could not get a share price")
+            info["currentPrice"] = float(price)
+
+            if not info.get("sharesOutstanding"):
+                sh = _row(bs, "Ordinary Shares Number", "Share Issued")
+                if len(sh):
+                    info["sharesOutstanding"] = float(sh.iloc[-1])
+            if not info.get("marketCap") and info.get("sharesOutstanding"):
+                info["marketCap"] = info["currentPrice"] * info["sharesOutstanding"]
+            if not info.get("longName"):
+                try:
+                    m = t.history_metadata
+                    info["longName"] = m.get("longName") or m.get("shortName")
+                except Exception:
+                    pass
+            if info.get("heldPercentInsiders") is None:
+                try:
+                    mh = t.major_holders
+                    if mh is not None and "insidersPercentHeld" in mh.index:
+                        info["heldPercentInsiders"] = float(mh.loc["insidersPercentHeld"].iloc[0])
+                except Exception:
+                    pass
             return dict(info=info, fin=fin, bs=bs, cf=cf)
         except Exception as e:
             last_err = e
@@ -161,9 +198,9 @@ def analyze(symbol, d, cfg=None):
 
     sector = info.get("sector", "") or ""
     industry = info.get("industry", "") or ""
-    is_fin = sector == "Financial Services" and any(
+    is_fin = (sector == "Financial Services" and any(
         k in industry for k in ("Bank", "Credit", "Mortgage", "Insurance", "Asset Management", "Capital Markets")
-    )
+    )) or (fin is not None and "Net Interest Income" in fin.index)  # banks/NBFCs even if Yahoo gives no sector
 
     net_worth, tot_assets, tot_liab = _last(equity), _last(assets), _last(liab)
     roe_s = (ni / equity).dropna()
@@ -172,6 +209,8 @@ def analyze(symbol, d, cfg=None):
     profit_years = int((ni > 0).sum())
     insiders = (info.get("heldPercentInsiders") or np.nan)
     pe = info.get("trailingPE")
+    if not pe and _last(ni) > 0:
+        pe = mcap / _last(ni)
     pb = price / (net_worth / shares) if net_worth > 0 else np.nan
 
     checks, exit_flags = [], []
