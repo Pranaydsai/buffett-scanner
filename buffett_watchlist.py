@@ -10,6 +10,7 @@ import json
 import os
 import smtplib
 import ssl
+import urllib.error
 import urllib.parse
 import urllib.request
 from email.message import EmailMessage
@@ -56,32 +57,44 @@ def storage_mode():
     return "github" if _gh() else "local"
 
 
-def _gh_call(method, payload=None):
+def _gh_call(method, payload=None, path="contents/watchlist.json"):
     tok, repo = _gh()
+    url = f"https://api.github.com/repos/{repo}" + (f"/{path}" if path else "")
     req = urllib.request.Request(
-        f"https://api.github.com/repos/{repo}/contents/watchlist.json",
-        method=method, data=json.dumps(payload).encode() if payload else None,
-        headers={"Authorization": f"Bearer {tok}", "Accept": "application/vnd.github+json"})
+        url, method=method, data=json.dumps(payload).encode() if payload else None,
+        headers={"Authorization": f"Bearer {tok}", "Accept": "application/vnd.github+json",
+                 "User-Agent": "buffett-scanner", "X-GitHub-Api-Version": "2022-11-28"})
     with urllib.request.urlopen(req, timeout=20) as r:
         return json.load(r)
 
 
-def load_watchlist():
+def load_watchlist(strict=False):
+    """strict=True raises on any read problem, so we never overwrite a good list with an empty one."""
     if _gh():
         try:
             r = _gh_call("GET")
             return json.loads(base64.b64decode(r["content"]).decode())
+        except urllib.error.HTTPError as e:
+            if e.code == 404:          # file simply not created yet
+                return []
+            if strict:
+                raise
+            return []
         except Exception:
+            if strict:
+                raise
             return []
     return _load(WL_FILE, [])
 
 
 def save_watchlist(items):
     if _gh():
+        sha = None
         try:
             sha = _gh_call("GET").get("sha")
-        except Exception:
-            sha = None
+        except urllib.error.HTTPError as e:
+            if e.code != 404:
+                raise
         body = {"message": "update watchlist",
                 "content": base64.b64encode(json.dumps(items, indent=2).encode()).decode()}
         if sha:
@@ -93,13 +106,51 @@ def save_watchlist(items):
 
 def add(symbol, target=None):
     symbol = bc.normalize_symbol(symbol)
-    items = [i for i in load_watchlist() if i["symbol"] != symbol]
+    items = [i for i in load_watchlist(strict=True) if i["symbol"] != symbol]
     items.append({"symbol": symbol, "target": float(target) if target else None})
     save_watchlist(items)
 
 
 def remove(symbol):
-    save_watchlist([i for i in load_watchlist() if i["symbol"] != symbol])
+    save_watchlist([i for i in load_watchlist(strict=True) if i["symbol"] != symbol])
+
+
+def restore(items):
+    """Merge a backup list into the current watchlist. Returns how many entries were restored."""
+    cur = {i["symbol"]: i for i in load_watchlist(strict=True)}
+    n = 0
+    for it in items:
+        if isinstance(it, dict) and it.get("symbol"):
+            sym = bc.normalize_symbol(str(it["symbol"]))
+            tgt = it.get("target")
+            cur[sym] = {"symbol": sym, "target": float(tgt) if tgt else None}
+            n += 1
+    save_watchlist(list(cur.values()))
+    return n
+
+
+def storage_check():
+    """-> (mode, ok, plain-English message)"""
+    if not _gh():
+        return ("local", False, "The watchlist is NOT connected to permanent storage, so it is erased every time the app "
+                                "restarts, sleeps or is rebooted. Connect it to GitHub (steps below) to keep it.")
+    repo = os.environ.get("WL_GITHUB_REPO")
+    try:
+        r = _gh_call("GET", path="")
+        perms = r.get("permissions")
+        if perms is not None and not perms.get("push"):
+            return ("github", False, f"Connected to {repo}, but the token is READ-ONLY. Create a token with "
+                                     "'Contents: Read and write'.")
+        warn = " ⚠️ That repository is PUBLIC, so anyone can see your watchlist. Make it private." if r.get("private") is False else ""
+        return ("github", True, f"Connected. Your watchlist is saved permanently in {repo}." + warn)
+    except urllib.error.HTTPError as e:
+        why = {401: "GitHub rejected the token (wrong, expired or copied with a space). Create a new one.",
+               403: "The token is not allowed to use that repository.",
+               404: f"Repository '{repo}' was not found, or the token was not given access to it. "
+                    "Check the name is exactly username/buffett-data."}.get(e.code, f"GitHub returned error {e.code}.")
+        return ("github", False, why)
+    except Exception as e:
+        return ("github", False, f"Could not reach GitHub: {e}")
 
 
 # ---------------------------------------------------------------- checking

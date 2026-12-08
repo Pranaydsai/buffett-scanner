@@ -1,4 +1,6 @@
 """One-click Buffett scanner UI.  Run via run_scanner.bat (Windows) or run_scanner.command (Mac)."""
+import json
+import os
 from concurrent.futures import ThreadPoolExecutor
 
 import pandas as pd
@@ -9,6 +11,13 @@ import buffett_universe as uni
 import buffett_watchlist as wl
 
 st.set_page_config(page_title="Buffett Scanner India", page_icon="🏛️", layout="wide", initial_sidebar_state="collapsed")
+
+for _k in ("WL_GITHUB_TOKEN", "WL_GITHUB_REPO"):
+    if not os.environ.get(_k):
+        try:
+            os.environ[_k] = str(st.secrets[_k]).strip()
+        except Exception:
+            pass
 
 DEFAULT_UNIVERSE = """HINDUNILVR NESTLEIND ITC BRITANNIA DABUR COLPAL MARICO ASIANPAINT PIDILITIND BERGEPAINT
 TITAN PAGEIND DMART HAVELLS POLYCAB ASTRAL TCS INFY HCLTECH PERSISTENT KPITTECH TATAELXSI
@@ -128,10 +137,80 @@ if wl_hits:
     st.success("🔔 **In your buy zone right now:** " + ", ".join(
         f"{h['name']} (₹{h['price']:,.0f} ≤ ₹{h['trigger']:,.0f})" for h in wl_hits))
 
-tab1, tab2, tab3 = st.tabs(["📋 Scan results", "🔎 Company report", "⭐ Watchlist"])
+NAV = ["📋 Scan results", "🔎 Company report", "⭐ Watchlist"]
+
+
+def open_report(sym):
+    """Jump to the Company report page for one stock."""
+    st.session_state["report_sym"] = sym
+    st.session_state["nav"] = NAV[1]
+    r_ = st.session_state.get("results", {}).get(sym)
+    st.session_state["report_pick"] = f"{r_['name']} ({sym})" if r_ else ""
+    st.session_state["typed_sym"] = ""
+    st.session_state["_scroll_top"] = True
+
+
+def wl_do(fn, *args):
+    """Run a watchlist change and show a clear error instead of crashing."""
+    try:
+        fn(*args)
+        st.session_state.pop("wl_status", None)
+        return True
+    except Exception as e:
+        st.error(f"Could not save the watchlist: {e}. See the storage status on the ⭐ Watchlist page.")
+        return False
+
+
+def _row_clicked(table_key, syms_key):
+    try:
+        rows = list(st.session_state[table_key]["selection"]["rows"])
+    except Exception:
+        rows = []
+    syms_ = st.session_state.get(syms_key, [])
+    if rows and rows[0] < len(syms_):
+        open_report(syms_[rows[0]])
+
+
+def _scan_row_clicked():
+    _row_clicked("scan_table", "_shown_syms")
+
+
+def _wl_row_clicked():
+    _row_clicked("wl_table", "_wl_syms")
+
+
+def _pick_changed():
+    v = st.session_state.get("report_pick", "")
+    st.session_state["report_sym"] = v.split("(")[-1].rstrip(")") if v else None
+
+
+def _typed_changed():
+    t = st.session_state.get("typed_sym", "").strip()
+    if t:
+        st.session_state["report_sym"] = bc.normalize_symbol(t)
+        st.session_state["report_pick"] = ""
+
+
+nav = st.radio("Go to", NAV, horizontal=True, key="nav", label_visibility="collapsed")
+if st.session_state.pop("_scroll_top", False):   # after opening a report, jump to the top of the page
+    _js = """<script>
+    const d = window.parent.document;
+    ['section.main', '[data-testid="stMain"]', '[data-testid="stAppViewContainer"]'].forEach(function (q) {
+        const e = d.querySelector(q); if (e) { e.scrollTo(0, 0); }
+    });
+    window.parent.scrollTo(0, 0);
+    </script>"""
+    try:                                   # newer Streamlit
+        st.iframe(_js, height=1)
+    except Exception:
+        try:                               # older Streamlit
+            import streamlit.components.v1 as components
+            components.html(_js, height=0)
+        except Exception:
+            pass                           # scrolling is a nicety; never break the app for it
 
 # ------------------------------------------------------------------ tab 1
-with tab1:
+if nav == NAV[0]:
     if not res and st.session_state.get("scanned"):
         st.error(f"The scan finished but none of the {st.session_state['scanned']} companies could be loaded. "
                  "This usually means Yahoo Finance is blocking or limiting the server. Details below.")
@@ -150,6 +229,7 @@ with tab1:
                 "Buy below ₹": round(r["buy_below"], 1), "Exit above ₹": round(r["exit_above"], 1),
                 "Upside %": round(r["upside"] * 100, 0) if r["upside"] == r["upside"] else None,
                 "Quality /100": r["quality"], "Verdict": r["verdict"], "Data to": r["latest_fy"],
+                "_sym": r["symbol"],
             })
         df = pd.DataFrame(rows)
         order = {"🟢": 0, "🟡": 1, "🟠": 2, "🔴": 3, "⚫": 4}
@@ -160,20 +240,38 @@ with tab1:
         c1.metric("Companies scanned", len(df))
         c2.metric("🟢 In buy zone", int(buys))
         c3.metric("🔴 Expensive", int((df["Verdict"].str[0] == "🔴").sum()))
-        view = st.radio("Show", ["🟢🟡 Best opportunities only", "Everything scanned"], horizontal=True)
+        search = st.text_input("🔍 Search by company name or symbol", key="list_search", placeholder="e.g. muthoot")
+        view = st.radio("Show", ["🟢🟡 Best opportunities only", "Everything scanned"], horizontal=True, key="list_view")
         shown = df[df["Verdict"].str[0].isin(["🟢", "🟡"])] if view.startswith("🟢") else df
+        if search.strip():
+            q_ = search.strip().lower()
+            shown = shown[shown["Company"].str.lower().str.contains(q_, regex=False)
+                          | shown["Symbol"].str.lower().str.contains(q_, regex=False)]
         if shown.empty:
-            st.info("No company is in the buy or fair-price zone in this batch. Choose 'Everything scanned' to see all.")
+            st.info("Nothing to show here. Try 'Everything scanned', clear the search box, or scan the next batch.")
         else:
-            st.dataframe(shown, use_container_width=True, hide_index=True, height=560)
-        st.download_button("⬇️ Download all results (CSV)", df.to_csv(index=False), "buffett_scan.csv")
+            PAGE = 20
+            pages = max(1, -(-len(shown) // PAGE))
+            if st.session_state.get("list_page", 1) > pages:
+                st.session_state["list_page"] = 1
+            page = st.number_input(f"Page (1 to {pages})", 1, pages, 1, key="list_page") if pages > 1 else 1
+            chunk = shown.iloc[(page - 1) * PAGE: page * PAGE]
+            st.markdown(f"**👇 Tap a company to open its full report** ({len(shown)} listed)")
+            for _, r_ in chunk.iterrows():
+                st.button(f"{r_['Verdict'][0]}  {r_['Company']}  ·  ₹{r_['Price ₹']:,.0f}  →  fair ₹{r_['Fair value ₹']:,.0f}"
+                          f"  ·  quality {r_['Quality /100']:.0f}",
+                          key=f"open_{r_['_sym']}", on_click=open_report, args=(r_["_sym"],), use_container_width=True)
+            with st.expander("📊 Full sortable table"):
+                st.session_state["_shown_syms"] = list(shown["_sym"])
+                st.caption("You can also tick the checkbox at the left of a row to open its report.")
+                st.dataframe(shown, use_container_width=True, hide_index=True, height=480, key="scan_table",
+                             on_select=_scan_row_clicked, selection_mode="single-row", column_config={"_sym": None})
+        st.download_button("⬇️ Download all results (CSV)", df.drop(columns="_sym").to_csv(index=False), "buffett_scan.csv")
         cands = [f"{r['name']} ({k.replace('.NS', '')})" for k, r in res.items() if r["tier"] != "Weak"]
         add_pick = st.multiselect("⭐ Add to watchlist (good businesses only)", cands)
         if st.button("Add selected to watchlist") and add_pick:
-            for p in add_pick:
-                wl.add(p.split("(")[-1].rstrip(")"))
-            st.session_state.pop("wl_status", None)
-            st.success(f"Added {len(add_pick)}. Open the ⭐ Watchlist tab.")
+            if all([wl_do(wl.add, p.split("(")[-1].rstrip(")")) for p in add_pick]):
+                st.success(f"Added {len(add_pick)}. Open the ⭐ Watchlist page.")
         if st.session_state.get("errors"):
             with st.expander(f"{len(st.session_state['errors'])} companies could not be loaded"):
                 st.write("\n".join(st.session_state["errors"]))
@@ -195,19 +293,24 @@ with tab1:
                 st.code(traceback.format_exc())
 
 # ------------------------------------------------------------------ tab 2
-with tab2:
-    pick = st.selectbox("Choose a scanned company", [""] + [f"{r['name']} ({k})" for k, r in res.items()])
-    typed = st.text_input("…or type any NSE symbol (e.g. TATAMOTORS)")
+if nav == NAV[1]:
+    options = [""] + [f"{r['name']} ({k})" for k, r in res.items()]
+    if st.session_state.get("report_pick", "") not in options:
+        st.session_state["report_pick"] = ""
+    st.button("⬅️ Back to scan results", on_click=lambda: st.session_state.update(nav=NAV[0]))
+    st.selectbox("Choose a scanned company", options, key="report_pick", on_change=_pick_changed)
+    st.text_input("…or type any NSE symbol (e.g. TATAMOTORS)", key="typed_sym", on_change=_typed_changed)
     rep = None
-    if typed.strip():
-        sym = bc.normalize_symbol(typed)
-        rep = run_one(sym, cfg)
+    sym_sel = st.session_state.get("report_sym")
+    if sym_sel:
+        rep = res.get(sym_sel) or run_one(sym_sel, cfg)
         if rep and "error" in rep:
-            st.error(rep["error"]); rep = None
+            st.error(rep["error"])
+            rep = None
         elif rep is None:
             st.error("Not enough data for this symbol.")
-    elif pick:
-        rep = res[pick.split("(")[-1].rstrip(")")]
+    else:
+        st.info("Open a company from the 🟢 buttons or table on the Scan results page, or pick / type one above.")
 
     if rep and rep.get("is_financial"):
         g = st.number_input("🏦 Gross NPA % (bad loans) from the latest NSE results filing. 0 = not entered",
@@ -226,9 +329,8 @@ with tab2:
                        f"({rep['data_age_months']:.0f} months ago). Quarterly results declared since then are NOT included, "
                        "so check the latest quarterly filing on NSE (links at the bottom).")
         if st.button("⭐ Add to watchlist", key="add_rep"):
-            wl.add(rep["symbol"])
-            st.session_state.pop("wl_status", None)
-            st.success("Added. You'll see a 🔔 banner here whenever it enters the buy zone.")
+            if wl_do(wl.add, rep["symbol"]):
+                st.success("Added. You'll see a 🔔 banner here whenever it enters the buy zone.")
 
         st.markdown("### 💰 Price guide")
         a, b, c_, d_, e = st.columns(5)
@@ -307,18 +409,37 @@ with tab2:
                    "Research tool, not investment advice.")
 
 # ------------------------------------------------------------------ tab 3
-with tab3:
-    if wl.storage_mode() == "local" and not st.session_state.get("_local_ok"):
-        st.caption("💾 Watchlist is saved on this device. For phone/cloud use, see the mobile setup guide.")
+if nav == NAV[2]:
+    if "storage" not in st.session_state:
+        st.session_state["storage"] = wl.storage_check()
+    _mode, _ok, _msg = st.session_state["storage"]
+    if _ok:
+        st.success("💾 " + _msg)
+    else:
+        st.error("💾 " + _msg)
+        with st.expander("🛠️ Fix it once (about 5 minutes)", expanded=True):
+            st.markdown("""
+1. On **github.com** click **+ → New repository**. Name it `buffett-data`, choose **Private**, tick **Add a README**, then **Create**.
+2. Click your profile picture → **Settings → Developer settings → Personal access tokens → Fine-grained tokens → Generate new token**.
+   Under *Repository access* choose **Only select repositories → buffett-data**. Under *Permissions → Repository permissions* set **Contents** to **Read and write**. Generate and copy the token.
+3. Open your app on Streamlit, click **Manage app** (bottom right) → **⋮ → Settings → Secrets**, paste the two lines below with your own values, and **Save**:
+```
+WL_GITHUB_TOKEN = "paste-your-token-here"
+WL_GITHUB_REPO = "your-github-username/buffett-data"
+```
+4. Wait a minute for the app to restart, open this page and press **Re-check storage**. It should turn green.
+""")
+    if st.button("🔄 Re-check storage"):
+        st.session_state.pop("storage", None)
+        st.rerun()
     st.write("Add companies you want to own at the right price. You get a 🔔 banner when one enters its buy zone. "
              "For phone/email alerts even when this page is closed, see the setup note at the bottom.")
     c1, c2, c3 = st.columns([2, 2, 1])
     new_sym = c1.text_input("NSE symbol", key="wl_sym", placeholder="e.g. TITAN")
     new_tgt = c2.number_input("Your own buy price ₹ (optional; 0 = use scanner's buy-below)", min_value=0.0, value=0.0)
     if c3.button("➕ Add", use_container_width=True) and new_sym.strip():
-        wl.add(new_sym, new_tgt or None)
-        st.session_state.pop("wl_status", None)
-        st.rerun()
+        if wl_do(wl.add, new_sym, new_tgt or None):
+            st.rerun()
 
     items = wl.load_watchlist()
     if not items:
@@ -328,8 +449,9 @@ with tab3:
             load.clear()
             st.session_state.pop("wl_status", None)
             st.rerun()
-        rows = []
+        rows, wl_syms = [], []
         for x in st.session_state.get("wl_status", []):
+            wl_syms.append(x["symbol"])
             if "error" in x:
                 rows.append({"Company": x["symbol"], "Status": f"⚠️ {x['error']}"})
                 continue
@@ -341,12 +463,26 @@ with tab3:
                 "Fair value ₹": round(x["fair"], 1), "Quality": x["quality"],
                 "Status": "🟢 IN BUY ZONE" if x["in_zone"] else f"⏳ {gap:.0f}% above alert price",
             })
-        st.dataframe(pd.DataFrame(rows), use_container_width=True, hide_index=True)
+        st.session_state["_wl_syms"] = wl_syms
+        st.caption("👆 Tap the checkbox at the left of a row to open that company's report.")
+        st.dataframe(pd.DataFrame(rows), use_container_width=True, hide_index=True, key="wl_table",
+                     on_select=_wl_row_clicked, selection_mode="single-row")
         rm = st.selectbox("Remove a company", [""] + [i["symbol"] for i in items])
         if rm and st.button("🗑️ Remove"):
-            wl.remove(rm)
-            st.session_state.pop("wl_status", None)
-            st.rerun()
+            if wl_do(wl.remove, rm):
+                st.rerun()
+
+    with st.expander("💾 Backup / restore your watchlist"):
+        st.download_button("⬇️ Download a backup file", json.dumps(wl.load_watchlist(), indent=2),
+                           "watchlist_backup.json", "application/json")
+        up = st.file_uploader("Restore from a backup file", type="json", key="wl_restore")
+        if up is not None and st.button("♻️ Restore now"):
+            try:
+                n = wl.restore(json.load(up))
+                st.session_state.pop("wl_status", None)
+                st.success(f"Restored {n} companies.")
+            except Exception as e:
+                st.error(f"Could not restore: {e}")
 
     with st.expander("📲 Get alerts even when this page is closed"):
         st.markdown("""
