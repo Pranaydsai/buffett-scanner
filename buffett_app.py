@@ -6,6 +6,7 @@ from concurrent.futures import ThreadPoolExecutor
 import pandas as pd
 import streamlit as st
 
+import buffett_backtest as bt
 import buffett_core as bc
 import buffett_universe as uni
 import buffett_watchlist as wl
@@ -29,6 +30,11 @@ RELIANCE LT ULTRACEMCO BEL"""
 @st.cache_data(ttl=6 * 3600, show_spinner=False)
 def load(symbol):
     return bc.fetch(symbol)
+
+
+@st.cache_data(ttl=12 * 3600, show_spinner=False)
+def load_prices(symbol):
+    return bc.fetch_prices(symbol)
 
 
 def run_one(sym, cfg, overrides=None):
@@ -137,7 +143,7 @@ if wl_hits:
     st.success("🔔 **In your buy zone right now:** " + ", ".join(
         f"{h['name']} (₹{h['price']:,.0f} ≤ ₹{h['trigger']:,.0f})" for h in wl_hits))
 
-NAV = ["📋 Scan results", "🔎 Company report", "⭐ Watchlist"]
+NAV = ["📋 Scan results", "🔎 Company report", "⭐ Watchlist", "📈 Backtest"]
 
 
 def open_report(sym):
@@ -491,3 +497,135 @@ WL_GITHUB_REPO = "your-github-username/buffett-data"
    (Telegram: create a bot with @BotFather and use its token plus your chat id. Gmail: use an *app password*, not your normal one).
 3. A desktop pop-up appears by default. You are alerted only when a stock *enters* the buy zone.
 """)
+
+
+# ------------------------------------------------------------------ backtest
+if nav == NAV[3]:
+    st.subheader("📈 Backtest: what would these rules have done in the past?")
+    st.write("This replays the scanner's buy and sell rules on past prices and lists **every trade**: when it would have "
+             "bought, at what price, the level it was waiting for, and when and why it sold. It uses the companies you "
+             "have already scanned.")
+    scanned_syms = list(res.keys())
+    if not scanned_syms:
+        st.info("Scan some companies first on the Scan results page, then come back here.")
+    else:
+        with st.expander("⚙️ Backtest settings", expanded=True):
+            c1, c2 = st.columns(2)
+            min_tier = c1.selectbox("Buy only companies rated", ["Good or better", "Wonderful only"])
+            min_years = c2.selectbox("Years of results needed before buying", [2, 3], index=0,
+                                     help="Yahoo gives about 4 years of yearly results. Needing 3 is stricter but the test period gets shorter.")
+            lag = c1.slider("Days after year-end that results become public", 45, 150, 90,
+                            help="The scanner may only use results that were public at the time. 90 days is cautious.")
+            cost = c2.slider("Trading cost per side %", 0.0, 1.0, 0.25, 0.05)
+            stop = c1.slider("Stop-loss % (0 = none, the Buffett way)", 0, 50, 0)
+            max_y = c2.slider("Sell after this many years (0 = no limit)", 0, 5, 0)
+            if len(scanned_syms) > 10:
+                n_max = st.slider("Companies to include", 10, len(scanned_syms), min(len(scanned_syms), 100))
+            else:
+                n_max = len(scanned_syms)
+            st.caption(f"Buy when the price falls to fair value less {mos}%. Sell when it reaches fair value plus {exit_p}%. "
+                       "(Change these in the left panel.)")
+        run_bt = st.button("▶️ RUN BACKTEST", type="primary", use_container_width=True)
+
+        if run_bt:
+            use = scanned_syms[:n_max]
+            params = dict(min_tier="Wonderful" if min_tier.startswith("Wonder") else "Good",
+                          cost=cost / 100, stop=stop / 100, max_years=max_y)
+            bench, bench_name = None, "none"
+            for b_sym, b_name in (("^CRSLDX", "Nifty 500"), ("^NSEI", "Nifty 50")):
+                try:
+                    bench, bench_name = load_prices(b_sym), b_name
+                    break
+                except Exception:
+                    continue
+
+            def _one(sym_):
+                try:
+                    d_ = load(sym_)
+                    px_ = load_prices(sym_)
+                    regs_ = bt.build_regimes(sym_, d_, cfg, lag, min_years, ref_price=float(px_["Close"].iloc[-1]))
+                    trs_ = bt.simulate_symbol(sym_, res[sym_]["name"], px_, regs_, bench, params)
+                    for t_ in trs_:
+                        t_["_sym"] = sym_
+                    return sym_, regs_, trs_, None
+                except Exception as e_:
+                    return sym_, [], [], f"{sym_}: {e_}"
+
+            all_tr, all_regs, errs = [], {}, []
+            bar = st.progress(0.0, text="Loading prices and replaying the rules…")
+            with ThreadPoolExecutor(max_workers=4) as ex:
+                for i, (sym_, regs_, trs_, err_) in enumerate(ex.map(_one, use), 1):
+                    bar.progress(i / len(use), text=f"Replayed {i} of {len(use)} companies")
+                    if err_:
+                        errs.append(err_)
+                    all_regs[sym_] = regs_
+                    all_tr += trs_
+            bar.empty()
+            tdf = pd.DataFrame(all_tr)
+            if not tdf.empty:
+                tdf = tdf.sort_values("Entry date").reset_index(drop=True)
+            st.session_state["bt"] = dict(trades=tdf, regimes=all_regs, errors=errs, bench=bench_name,
+                                          n=len(use), params=params)
+
+        bs = st.session_state.get("bt")
+        if bs:
+            t = bs["trades"]
+            if bs["errors"]:
+                with st.expander(f"{len(bs['errors'])} companies could not be tested"):
+                    st.write("\n".join(bs["errors"][:30]))
+            if t.empty:
+                st.warning("No trades were triggered. Either no company fell into its buy zone during the test window, or "
+                           "there was not enough history. Try 'Good or better', needing 2 years of results, or include more companies.")
+            else:
+                s_ = bt.summarize(t)
+                start_d, end_d = t["Entry date"].min(), max(t["Exit date"].max(), t["Entry date"].max())
+                st.markdown(f"#### Results · {bs['n']} companies tested · {start_d} to {end_d}")
+                m1, m2, m3, m4 = st.columns(4)
+                m1.metric("Trades", f"{s_['trades']}", f"{s_['closed']} closed · {s_['open']} open")
+                m2.metric("Closed trades that made money", "n/a" if s_["win_rate"] != s_["win_rate"] else f"{s_['win_rate']:.0f}%")
+                m3.metric("Average return per trade", f"{s_['avg_return']:+.1f}%", f"median {s_['median_return']:+.1f}%")
+                m4.metric(f"{bs['bench']} on same dates", "n/a" if s_["avg_index"] != s_["avg_index"] else f"{s_['avg_index']:+.1f}%",
+                          "" if s_["avg_excess"] != s_["avg_excess"] else f"scanner {s_['avg_excess']:+.1f}% better")
+                m5, m6, m7, m8 = st.columns(4)
+                m5.metric("Beat the index", "n/a" if s_["beat_index"] != s_["beat_index"] else f"{s_['beat_index']:.0f}% of trades")
+                m6.metric("Average time held", f"{s_['avg_days']:.0f} days")
+                m7.metric("Worst dip while holding", f"{s_['worst_dip']:.0f}%")
+                m8.metric("Profit if ₹1 lakh per trade", f"₹{s_['pnl_per_lakh']:,.0f}")
+                st.info(
+                    f"In plain English: the rules would have made **{s_['trades']} trades**. "
+                    f"The average trade returned **{s_['avg_return']:+.1f}%** after costs in about {s_['avg_days']:.0f} days"
+                    + ("" if s_["avg_index"] != s_["avg_index"] else f", while the {bs['bench']} returned {s_['avg_index']:+.1f}% over the same dates")
+                    + ".")
+                if s_["trades"] < 30:
+                    st.warning(f"Only {s_['trades']} trades. That is too few to say whether the rules really work. Scan and include more companies.")
+                st.caption("⚠️ Read with care: Yahoo gives only about 4 years of yearly results, so this covers a short stretch of "
+                           "market history. It tests today's companies only (survivorship bias), ignores dividends, and share counts "
+                           "and promoter holding are today's. A good result here is encouraging, not proof.")
+
+                st.markdown("### 🧾 Every trade")
+                st.dataframe(t, use_container_width=True, hide_index=True, height=420, column_config={"_sym": None})
+                st.download_button("⬇️ Download trade log (CSV)", t.drop(columns="_sym").to_csv(index=False), "backtest_trades.csv")
+
+                eq = bt.equity_curve(t)
+                if not eq.empty:
+                    st.markdown("### 💰 Running profit (₹1 lakh in every trade)")
+                    st.line_chart(eq)
+
+                st.markdown("### 🔍 Look at one trade")
+                labels = [f"{r['Company']} · {r['Entry date']} → {r['Exit date']} · {r['Return % (after costs)']:+.1f}%"
+                          for _, r in t.iterrows()]
+                pick_t = st.selectbox("Choose a trade", labels, key="bt_pick")
+                row_t = t.iloc[labels.index(pick_t)]
+                st.write(
+                    f"**Bought** on {row_t['Entry date']} at **₹{row_t['Entry price ₹']:,.2f}**. The price had fallen to the "
+                    f"buy-below level of ₹{row_t['Buy-below level ₹']:,.0f} (fair value ₹{row_t['Fair value at entry ₹']:,.0f}, "
+                    f"quality {row_t['Quality at entry']}/100). The exit level was ₹{row_t['Exit level at entry ₹']:,.0f}.  \n"
+                    f"**{'Sold' if row_t['Status'] == 'Closed' else 'Still holding'}** on {row_t['Exit date']} at "
+                    f"**₹{row_t['Exit price ₹']:,.2f}**. Reason: {row_t['Exit reason']}. "
+                    f"Result: **{row_t['Return % (after costs)']:+.1f}%** after costs "
+                    f"(worst dip {row_t['Worst dip while held %']:.0f}%, best run-up {row_t['Best run-up %']:.0f}%).")
+                try:
+                    px_t = load_prices(row_t["_sym"])
+                    st.line_chart(bt.levels_frame(px_t, bs["regimes"][row_t["_sym"]], row_t["Entry date"], row_t["Exit date"]))
+                except Exception:
+                    st.caption("Price chart not available for this trade.")

@@ -140,6 +140,25 @@ def fetch(symbol):
     raise RuntimeError(f"{type(last_err).__name__}: {last_err}")
 
 
+def fetch_prices(symbol, years=6):
+    """Daily Open/Close history (split-adjusted, dividends not included) for backtesting."""
+    import time
+    import yfinance as yf
+    last_err = None
+    for attempt in range(3):
+        try:
+            h = yf.Ticker(symbol).history(period=f"{years}y", auto_adjust=False)
+            if h is None or len(h) < 50:
+                raise ValueError("no price history returned")
+            h = h[["Open", "Close"]].copy()
+            h.index = pd.to_datetime(h.index).tz_localize(None).normalize()
+            return h[~h.index.duplicated()].dropna(subset=["Open", "Close"])
+        except Exception as e:
+            last_err = e
+            time.sleep(1.5 * (attempt + 1))
+    raise RuntimeError(f"{type(last_err).__name__}: {last_err}")
+
+
 # --------------------------------------------------------------------------- valuation
 
 
@@ -200,9 +219,14 @@ def analyze(symbol, d, cfg=None, overrides=None):
 
     sector = info.get("sector", "") or ""
     industry = info.get("industry", "") or ""
-    is_fin = (sector == "Financial Services" and any(
-        k in industry for k in ("Bank", "Credit", "Mortgage", "Insurance", "Asset Management", "Capital Markets")
-    )) or (fin is not None and "Net Interest Income" in fin.index)  # banks/NBFCs even if Yahoo gives no sector
+    if sector:
+        # only genuine lenders use the bank model (asset managers, exchanges, depositories use the normal model)
+        is_fin = sector == "Financial Services" and any(k in industry for k in ("Bank", "Credit", "Mortgage"))
+    else:
+        # Yahoo gave no sector: call it a lender only if interest income dominates revenue AND it is highly leveraged
+        ii = _row(fin, "Interest Income")
+        lev_ = (_last(assets) / _last(equity)) if len(assets) and len(equity) and _last(equity) > 0 else 0
+        is_fin = bool(len(ii) and len(rev) and _last(rev) > 0 and _last(ii) / _last(rev) >= 0.4 and lev_ >= 6)
 
     net_worth, tot_assets, tot_liab = _last(equity), _last(assets), _last(liab)
     roe_s = (ni / equity).dropna()
