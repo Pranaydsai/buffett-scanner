@@ -159,6 +159,29 @@ def fetch_prices(symbol, years=6):
     raise RuntimeError(f"{type(last_err).__name__}: {last_err}")
 
 
+def yf_search(query, limit=8):
+    """Look a company up by NAME on Yahoo. Returns [(symbol, name)] for NSE/BSE listings (NSE first)."""
+    try:
+        import yfinance as yf
+        quotes = yf.Search(query, max_results=15).quotes
+    except Exception:
+        return []
+    hits = []
+    for q in quotes:
+        sym = q.get("symbol", "")
+        if sym.endswith((".NS", ".BO")):
+            hits.append((sym, q.get("longname") or q.get("shortname") or sym))
+    hits.sort(key=lambda x: 0 if x[0].endswith(".NS") else 1)
+    seen, out = set(), []
+    for sym, nm in hits:
+        base = sym.rsplit(".", 1)[0]
+        if base in seen:
+            continue
+        seen.add(base)
+        out.append((sym, nm))
+    return out[:limit]
+
+
 # --------------------------------------------------------------------------- valuation
 
 

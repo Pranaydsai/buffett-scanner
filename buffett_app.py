@@ -1,4 +1,5 @@
 """One-click Buffett scanner UI.  Run via run_scanner.bat (Windows) or run_scanner.command (Mac)."""
+import html
 import json
 import os
 from concurrent.futures import ThreadPoolExecutor
@@ -12,6 +13,55 @@ import buffett_universe as uni
 import buffett_watchlist as wl
 
 st.set_page_config(page_title="Buffett Scanner India", page_icon="🏛️", layout="wide", initial_sidebar_state="collapsed")
+
+st.markdown("""<style>
+.block-container{max-width:1080px;padding-top:1.4rem;padding-bottom:5rem}
+footer{visibility:hidden}
+.app-title{font-size:1.65rem;font-weight:750;letter-spacing:-.01em;line-height:1.2}
+.app-title span{opacity:.55;font-weight:600}
+.app-sub{opacity:.65;margin:0 0 .9rem 0;font-size:.95rem}
+.hero-name{font-size:1.65rem;font-weight:750;line-height:1.2;margin:.1rem 0 .1rem 0}
+div[data-testid="stMetric"]{background:rgba(128,128,128,.07);border:1px solid rgba(128,128,128,.18);border-radius:14px;padding:12px 16px}
+div[data-testid="stMetricLabel"] p{font-size:.8rem;opacity:.75}
+.st-key-nav div[role="radiogroup"]{gap:.4rem;flex-wrap:wrap}
+.st-key-nav label{background:rgba(128,128,128,.10);border-radius:999px;padding:.35rem .95rem;cursor:pointer;margin:0}
+.st-key-nav label > div:first-child{display:none}
+.st-key-nav label:has(input:checked){background:#1f2937}
+.st-key-nav label:has(input:checked) p{color:#fff}
+[class*="st-key-open_"] button,[class*="st-key-quick_"] button{justify-content:flex-start;text-align:left;border-radius:12px;padding:.7rem 1rem}
+[class*="st-key-open_"] button p,[class*="st-key-quick_"] button p{text-align:left}
+button[kind="primary"]{border-radius:12px;font-weight:650}
+div[data-testid="stExpander"]{border-radius:12px}
+</style>""", unsafe_allow_html=True)
+
+VERDICT_COLOR = {"🟢": "#16a34a", "🟡": "#ca8a04", "🟠": "#ea580c", "🔴": "#dc2626", "⚫": "#6b7280"}
+
+
+def badge(verdict):
+    col = VERDICT_COLOR.get(verdict[:1], "#6b7280")
+    return (f'<span style="display:inline-block;padding:4px 14px;border-radius:999px;font-weight:650;font-size:14px;'
+            f'color:{col};background:{col}1f;border:1px solid {col}66">{html.escape(verdict)}</span>')
+
+
+def price_bar(r):
+    """A coloured bar: where today's price sits between buy zone, fair, fully valued and expensive."""
+    p, b, f, e = r["price"], r["buy_below"], r["fair"], r["exit_above"]
+    if not f or f <= 0:
+        return ""
+    lo, hi = min(p, b) * 0.8, max(p, e) * 1.15
+    pos = lambda x: max(0.0, min(100.0, (x - lo) / (hi - lo) * 100))
+    cuts, cols = [0, pos(b), pos(f * 1.10), pos(e), 100], ["#16a34a", "#eab308", "#f97316", "#dc2626"]
+    segs = "".join(f'<div style="position:absolute;left:{cuts[i]:.1f}%;width:{max(cuts[i + 1] - cuts[i], 0):.1f}%;'
+                   f'height:100%;background:{cols[i]}"></div>' for i in range(4))
+    ticks = "".join(f'<div style="position:absolute;top:8px;left:{pos(x):.1f}%;transform:translateX(-50%);font-size:11px;'
+                    f'opacity:.8;white-space:nowrap;text-align:center">{lab}<br>₹{x:,.0f}</div>'
+                    for x, lab in ((b, "Buy below"), (f, "Fair value"), (e, "Exit level")))
+    marker = (f'<div style="position:absolute;left:{pos(p):.1f}%;top:-36px;transform:translateX(-50%);text-align:center;'
+              f'font-size:12px;font-weight:700;white-space:nowrap">Now ₹{p:,.0f}'
+              f'<div style="width:2px;height:22px;background:currentColor;margin:2px auto 0 auto"></div></div>')
+    return (f'<div style="position:relative;margin:44px 8px 58px 8px"><div style="position:relative;height:12px;'
+            f'border-radius:6px;overflow:hidden">{segs}</div>{marker}<div style="position:relative;height:0">{ticks}</div></div>')
+
 
 for _k in ("WL_GITHUB_TOKEN", "WL_GITHUB_REPO"):
     if not os.environ.get(_k):
@@ -54,7 +104,8 @@ with st.sidebar.expander("Settings (optional)", expanded=True):
     exit_p = st.slider("Exit when price is above fair value by %", 10, 60, 30)
 cfg = dict(discount=req / 100, mos_buy=mos / 100, exit_premium=exit_p / 100)
 
-st.title("🏛️ Buffett Scanner · India")
+st.markdown('<div class="app-title">🏛️ Buffett Scanner <span>India</span></div>'
+            '<div class="app-sub">Wonderful companies at fair prices</div>', unsafe_allow_html=True)
 
 
 # ------------------------------------------------------------------ what to scan
@@ -114,8 +165,7 @@ elif pending:
 else:
     label = f"✅ All {len(syms)} companies scanned"
 go = st.button(label, type="primary", use_container_width=True, disabled=not pending)
-st.write("Companies are scored on business quality, then valued. 🟢 = wonderful business at a good price. "
-         "Each batch takes about 1–3 minutes; click again to continue until everything is scanned.")
+st.caption("Each batch takes about 1–3 minutes. Tap the button again to keep scanning until every company is done.")
 
 if go and pending:
     todo = pending[:batch]
@@ -143,6 +193,35 @@ if wl_hits:
     st.success("🔔 **In your buy zone right now:** " + ", ".join(
         f"{h['name']} (₹{h['price']:,.0f} ≤ ₹{h['trigger']:,.0f})" for h in wl_hits))
 
+@st.cache_data(ttl=24 * 3600, show_spinner=False)
+def nse_names():
+    """symbol -> company name from NSE's official index lists (Nifty 500 + Microcap 250)."""
+    rows = {}
+    for nm in ("Nifty 500", "Nifty Microcap 250"):
+        try:
+            df_, _ = uni.download(nm)
+        except Exception:
+            continue
+        for _, r_ in df_.iterrows():
+            rows[bc.normalize_symbol(r_["Symbol"])] = str(r_.get("Company Name") or r_["Symbol"])
+    if not rows:
+        raise RuntimeError("NSE list unavailable")   # raising means the empty result is not cached
+    return rows
+
+
+def finder_map(res_):
+    """symbol -> search label, built from NSE lists + scanned companies + the built-in list."""
+    try:
+        names = dict(nse_names())
+    except Exception:
+        names = {}
+    for sym_, r_ in res_.items():
+        names.setdefault(sym_, r_["name"])
+    for x_ in DEFAULT_UNIVERSE.split():
+        names.setdefault(bc.normalize_symbol(x_), x_)
+    return {s_: f"{n_}  ({s_.replace('.NS', '').replace('.BO', '')})" for s_, n_ in names.items()}
+
+
 NAV = ["📋 Scan results", "🔎 Company report", "⭐ Watchlist", "📈 Backtest"]
 
 
@@ -150,9 +229,7 @@ def open_report(sym):
     """Jump to the Company report page for one stock."""
     st.session_state["report_sym"] = sym
     st.session_state["nav"] = NAV[1]
-    r_ = st.session_state.get("results", {}).get(sym)
-    st.session_state["report_pick"] = f"{r_['name']} ({sym})" if r_ else ""
-    st.session_state["typed_sym"] = ""
+    st.session_state["finder_ver"] = st.session_state.get("finder_ver", 0) + 1   # refresh the search box
     st.session_state["_scroll_top"] = True
 
 
@@ -185,16 +262,18 @@ def _wl_row_clicked():
     _row_clicked("wl_table", "_wl_syms")
 
 
-def _pick_changed():
-    v = st.session_state.get("report_pick", "")
-    st.session_state["report_sym"] = v.split("(")[-1].rstrip(")") if v else None
-
-
-def _typed_changed():
+def _search_typed():
     t = st.session_state.get("typed_sym", "").strip()
+    hits = bc.yf_search(t) if t else []
+    st.session_state["_yf_hits"] = hits
+    st.session_state["_yf_msg"] = "" if hits else "No NSE or BSE company found for that. Check the spelling or try the symbol."
+
+
+def _open_typed():
+    t = st.session_state.get("typed_sym", "").strip().replace(" ", "")
     if t:
         st.session_state["report_sym"] = bc.normalize_symbol(t)
-        st.session_state["report_pick"] = ""
+        st.session_state["finder_ver"] = st.session_state.get("finder_ver", 0) + 1
 
 
 nav = st.radio("Go to", NAV, horizontal=True, key="nav", label_visibility="collapsed")
@@ -241,20 +320,24 @@ if nav == NAV[0]:
         order = {"🟢": 0, "🟡": 1, "🟠": 2, "🔴": 3, "⚫": 4}
         df["_o"] = df["Verdict"].str[0].map(order)
         df = df.sort_values(["_o", "Quality /100"], ascending=[True, False]).drop(columns="_o")
-        buys = (df["Verdict"].str[0] == "🟢").sum()
-        c1, c2, c3 = st.columns(3)
-        c1.metric("Companies scanned", len(df))
-        c2.metric("🟢 In buy zone", int(buys))
-        c3.metric("🔴 Expensive", int((df["Verdict"].str[0] == "🔴").sum()))
-        search = st.text_input("🔍 Search by company name or symbol", key="list_search", placeholder="e.g. muthoot")
-        view = st.radio("Show", ["🟢🟡 Best opportunities only", "Everything scanned"], horizontal=True, key="list_view")
+        counts = df["Verdict"].str[0].value_counts()
+        c1, c2, c3, c4 = st.columns(4)
+        c1.metric("Scanned", len(df))
+        c2.metric("🟢 Buy zone", int(counts.get("🟢", 0)))
+        c3.metric("🟡 Fair price", int(counts.get("🟡", 0)))
+        c4.metric("🔴 Expensive", int(counts.get("🔴", 0)))
+        f1, f2 = st.columns([3, 2])
+        search = f1.text_input("Search", key="list_search", placeholder="🔍 Search company or symbol",
+                               label_visibility="collapsed")
+        view = f2.radio("Show", ["🟢🟡 Best picks", "Everything"], horizontal=True, key="list_view",
+                        label_visibility="collapsed")
         shown = df[df["Verdict"].str[0].isin(["🟢", "🟡"])] if view.startswith("🟢") else df
         if search.strip():
             q_ = search.strip().lower()
             shown = shown[shown["Company"].str.lower().str.contains(q_, regex=False)
                           | shown["Symbol"].str.lower().str.contains(q_, regex=False)]
         if shown.empty:
-            st.info("Nothing to show here. Try 'Everything scanned', clear the search box, or scan the next batch.")
+            st.info("Nothing here yet. Try **Everything**, clear the search, or scan the next batch.")
         else:
             PAGE = 20
             pages = max(1, -(-len(shown) // PAGE))
@@ -262,25 +345,24 @@ if nav == NAV[0]:
                 st.session_state["list_page"] = 1
             page = st.number_input(f"Page (1 to {pages})", 1, pages, 1, key="list_page") if pages > 1 else 1
             chunk = shown.iloc[(page - 1) * PAGE: page * PAGE]
-            st.markdown(f"**👇 Tap a company to open its full report** ({len(shown)} listed)")
+            st.caption(f"{len(shown)} companies · tap one to open its report")
             for _, r_ in chunk.iterrows():
                 st.button(f"{r_['Verdict'][0]}  {r_['Company']}  ·  ₹{r_['Price ₹']:,.0f}  →  fair ₹{r_['Fair value ₹']:,.0f}"
                           f"  ·  quality {r_['Quality /100']:.0f}",
                           key=f"open_{r_['_sym']}", on_click=open_report, args=(r_["_sym"],), use_container_width=True)
-            with st.expander("📊 Full sortable table"):
-                st.session_state["_shown_syms"] = list(shown["_sym"])
-                st.caption("You can also tick the checkbox at the left of a row to open its report.")
-                st.dataframe(shown, use_container_width=True, hide_index=True, height=480, key="scan_table",
-                             on_select=_scan_row_clicked, selection_mode="single-row", column_config={"_sym": None})
-        st.download_button("⬇️ Download all results (CSV)", df.drop(columns="_sym").to_csv(index=False), "buffett_scan.csv")
-        cands = [f"{r['name']} ({k.replace('.NS', '')})" for k, r in res.items() if r["tier"] != "Weak"]
-        add_pick = st.multiselect("⭐ Add to watchlist (good businesses only)", cands)
-        if st.button("Add selected to watchlist") and add_pick:
-            if all([wl_do(wl.add, p.split("(")[-1].rstrip(")")) for p in add_pick]):
-                st.success(f"Added {len(add_pick)}. Open the ⭐ Watchlist page.")
-        if st.session_state.get("errors"):
-            with st.expander(f"{len(st.session_state['errors'])} companies could not be loaded"):
-                st.write("\n".join(st.session_state["errors"]))
+        with st.expander("🧰 More tools: full table, download, add to watchlist"):
+            st.session_state["_shown_syms"] = list(shown["_sym"])
+            st.dataframe(shown, use_container_width=True, hide_index=True, height=420, key="scan_table",
+                         on_select=_scan_row_clicked, selection_mode="single-row", column_config={"_sym": None})
+            st.download_button("⬇️ Download all results (CSV)", df.drop(columns="_sym").to_csv(index=False), "buffett_scan.csv")
+            cands = [f"{r['name']} ({k.replace('.NS', '')})" for k, r in res.items() if r["tier"] != "Weak"]
+            add_pick = st.multiselect("⭐ Add to watchlist (good businesses only)", cands)
+            if st.button("Add selected to watchlist") and add_pick:
+                if all([wl_do(wl.add, p.split("(")[-1].rstrip(")")) for p in add_pick]):
+                    st.success(f"Added {len(add_pick)}. Open the ⭐ Watchlist page.")
+            if st.session_state.get("errors"):
+                st.caption(f"{len(st.session_state['errors'])} companies could not be loaded:")
+                st.write("\n".join(st.session_state["errors"][:40]))
 
     with st.expander("🩺 Connection test (use if results are empty)"):
         sym_t = st.text_input("Symbol to test", "RELIANCE", key="tsym")
@@ -300,119 +382,145 @@ if nav == NAV[0]:
 
 # ------------------------------------------------------------------ tab 2
 if nav == NAV[1]:
-    options = [""] + [f"{r['name']} ({k})" for k, r in res.items()]
-    if st.session_state.get("report_pick", "") not in options:
-        st.session_state["report_pick"] = ""
-    st.button("⬅️ Back to scan results", on_click=lambda: st.session_state.update(nav=NAV[0]))
-    st.selectbox("Choose a scanned company", options, key="report_pick", on_change=_pick_changed)
-    st.text_input("…or type any NSE symbol (e.g. TATAMOTORS)", key="typed_sym", on_change=_typed_changed)
+    fmap = finder_map(res)
+    sym_by_label = {v: k for k, v in fmap.items()}
+    options = sorted(fmap.values())
+    cur_sym = st.session_state.get("report_sym")
+    cur_label = fmap.get(cur_sym)
+    st.button("⬅️ Back to results", on_click=lambda: st.session_state.update(nav=NAV[0]))
+    choice = st.selectbox("Find a company", options, index=options.index(cur_label) if cur_label in options else None,
+                          placeholder="🔍 Type a company name or symbol…", label_visibility="collapsed",
+                          key=f"finder_{st.session_state.get('finder_ver', 0)}")
+    if choice and sym_by_label.get(choice) != cur_sym:
+        cur_sym = sym_by_label[choice]
+        st.session_state["report_sym"] = cur_sym
+    with st.expander("Can't find it? Search by name or type the NSE symbol",
+                     expanded=bool(st.session_state.get("_yf_hits") or st.session_state.get("_yf_msg"))):
+        st.text_input("Company name or NSE symbol", key="typed_sym", placeholder="e.g. Muthoot Finance, or TATAMOTORS")
+        x1, x2 = st.columns(2)
+        x1.button("🔎 Search by name", on_click=_search_typed, use_container_width=True)
+        x2.button("Open as NSE symbol", on_click=_open_typed, use_container_width=True)
+        if st.session_state.get("_yf_msg"):
+            st.caption(st.session_state["_yf_msg"])
+        for sym_h, nm_h in st.session_state.get("_yf_hits", []):
+            st.button(f"{nm_h}  ({sym_h.replace('.NS', '').replace('.BO', '')})", key=f"quick_hit_{sym_h}",
+                      on_click=open_report, args=(sym_h,), use_container_width=True)
+
     rep = None
-    sym_sel = st.session_state.get("report_sym")
-    if sym_sel:
-        rep = res.get(sym_sel) or run_one(sym_sel, cfg)
+    if cur_sym:
+        with st.spinner("Loading company data…"):
+            rep = res.get(cur_sym) or run_one(cur_sym, cfg)
         if rep and "error" in rep:
-            st.error(rep["error"])
+            st.error("Could not load this company. Check the symbol, or try again in a minute "
+                     "(Yahoo Finance sometimes limits requests).")
+            st.caption(rep["error"])
             rep = None
         elif rep is None:
-            st.error("Not enough data for this symbol.")
+            st.error("Not enough data for this company.")
     else:
-        st.info("Open a company from the 🟢 buttons or table on the Scan results page, or pick / type one above.")
+        st.info("Search for any company above, or tap one of these:")
+        order_ = {"🟢": 0, "🟡": 1, "🟠": 2, "🔴": 3, "⚫": 4}
+        top_ = sorted(res.values(), key=lambda r: (order_.get(r["verdict"][0], 9), -r["quality"]))[:6]
+        for r in top_:
+            st.button(f"{r['verdict'][0]}  {r['name']}  ·  ₹{r['price']:,.0f}  →  fair ₹{r['fair']:,.0f}",
+                      key=f"quick_{r['symbol']}", on_click=open_report, args=(r["symbol"],), use_container_width=True)
 
     if rep and rep.get("is_financial"):
-        g = st.number_input("🏦 Gross NPA % (bad loans) from the latest NSE results filing. 0 = not entered",
-                            min_value=0.0, max_value=30.0, value=0.0, step=0.1, key=f"gnpa_{rep['symbol']}",
-                            help="Lenders can only be rated 'Wonderful' after you confirm bad loans are 3% or lower.")
+        g = 0.0
+        with st.expander("🏦 This is a lender. Add its Gross NPA % for a fuller rating"):
+            g = st.number_input("Gross NPA % (bad loans) from the latest NSE results filing. 0 = not entered",
+                                min_value=0.0, max_value=30.0, value=0.0, step=0.1, key=f"gnpa_{rep['symbol']}",
+                                help="Lenders can only be rated 'Wonderful' after you confirm bad loans are 3% or lower.")
         if g > 0:
             rep = bc.analyze(rep["symbol"], load(rep["symbol"]), cfg, {"gnpa": g}) or rep
 
     if rep:
-        st.header(rep["name"])
-        st.caption(f"{rep['sector']} · {rep['industry']} · {rep['model']}")
-        st.subheader(rep["verdict"])
+        st.markdown(f'<div class="hero-name">{html.escape(rep["name"])}</div>', unsafe_allow_html=True)
+        st.caption(f"{rep['sector'] or '-'} · {rep['industry'] or '-'}")
+        st.markdown(badge(rep["verdict"]), unsafe_allow_html=True)
         st.write(rep["summary"])
+        _bar = price_bar(rep)
+        if _bar:
+            st.markdown(_bar, unsafe_allow_html=True)
+        a_, b_, c_, d_ = st.columns(4)
+        a_.metric("Price now", f"₹{rep['price']:,.0f}")
+        b_.metric("Fair value", f"₹{rep['fair']:,.0f}",
+                  None if rep["upside"] != rep["upside"] else f"{rep['upside'] * 100:+.0f}% vs price")
+        c_.metric("🟢 Buy below", f"₹{rep['buy_below']:,.0f}")
+        d_.metric("🔴 Exit above", f"₹{rep['exit_above']:,.0f}")
         if rep["data_age_months"] == rep["data_age_months"] and rep["data_age_months"] > 8:
-            st.warning(f"⏳ The yearly figures here are for the year ended {rep['latest_fy']} "
-                       f"({rep['data_age_months']:.0f} months ago). Quarterly results declared since then are NOT included, "
-                       "so check the latest quarterly filing on NSE (links at the bottom).")
+            st.warning(f"⏳ Yearly figures are for the year ended {rep['latest_fy']} ({rep['data_age_months']:.0f} months ago). "
+                       "Newer quarterly results are not included. Check the 🔎 Verify tab.")
         if st.button("⭐ Add to watchlist", key="add_rep"):
             if wl_do(wl.add, rep["symbol"]):
-                st.success("Added. You'll see a 🔔 banner here whenever it enters the buy zone.")
+                st.success("Added. You'll see a 🔔 banner whenever it enters the buy zone.")
 
-        st.markdown("### 💰 Price guide")
-        a, b, c_, d_, e = st.columns(5)
-        a.metric("Price now", f"₹{rep['price']:,.0f}")
-        b.metric("Fair value", f"₹{rep['fair']:,.0f}", f"{rep['upside'] * 100:+.0f}% vs price")
-        c_.metric("🟢 Buy below", f"₹{rep['buy_below']:,.0f}")
-        d_.metric("🔴 Consider exit above", f"₹{rep['exit_above']:,.0f}")
-        e.metric("Quality", f"{rep['quality']}/100", rep["tier"])
-        if rep["w52_low"] and rep["w52_high"]:
-            st.caption(f"52-week range: ₹{rep['w52_low']:,.0f} – ₹{rep['w52_high']:,.0f}")
-        if rep["sens"]:
-            st.markdown("### 🎚️ How sure is this fair value?")
-            st.caption("Fair value is an estimate. It moves a lot with the assumption you make, so look at the range, not one number.")
-            st.dataframe(pd.DataFrame({
-                "Assumption": list(rep["sens"].keys()),
-                "Fair value ₹": [round(v) for v in rep["sens"].values()],
-                "vs today's price": [f"{(v / rep['price'] - 1) * 100:+.0f}%" for v in rep["sens"].values()],
-            }), hide_index=True, use_container_width=True)
-        if rep["implied_roe"]:
-            st.info(f"At ₹{rep['price']:,.0f} the market is already pricing in a lasting return on equity of about "
-                    f"**{rep['implied_roe'] * 100:.0f}%**. Ask yourself: can this lender keep earning that?")
+        t_val, t_q, t_bs, t_exit, t_ver = st.tabs(["💰 Valuation", "✅ Quality", "🏦 Balance sheet", "🚪 Exit watch", "🔎 Verify"])
 
-        st.markdown("### 🏦 What the company owns and owes (₹ Crore)")
-        m = st.columns(5)
-        m[0].metric("Total assets (owns)", f"{rep['total_assets']:,.0f}")
-        m[1].metric("Total liabilities (owes)", f"{rep['total_liabilities']:,.0f}")
-        m[2].metric("Net worth (owner's money)", f"{rep['net_worth']:,.0f}")
-        m[3].metric("Debt", "n/a" if rep["debt"] != rep["debt"] else f"{rep['debt']:,.0f}")
-        m[4].metric("Cash", "n/a" if rep["cash"] != rep["cash"] else f"{rep['cash']:,.0f}")
-        st.caption("Net worth = assets − liabilities.")
+        with t_val:
+            st.caption("Bar colours: 🟢 buy zone · 🟡 fair price · 🟠 fully valued · 🔴 expensive")
+            if rep["w52_low"] and rep["w52_high"]:
+                st.write(f"**52-week range:** ₹{rep['w52_low']:,.0f} to ₹{rep['w52_high']:,.0f}")
+            if rep["sens"]:
+                st.markdown("**How sure is the fair value?** It moves a lot with the assumption, so look at the range.")
+                st.dataframe(pd.DataFrame({
+                    "If…": list(rep["sens"].keys()),
+                    "Fair value ₹": [round(v) for v in rep["sens"].values()],
+                    "vs today's price": [f"{(v / rep['price'] - 1) * 100:+.0f}%" for v in rep["sens"].values()],
+                }), hide_index=True, use_container_width=True)
+            if rep["implied_roe"]:
+                st.info(f"At ₹{rep['price']:,.0f} the market already prices in a lasting return on equity of about "
+                        f"**{rep['implied_roe'] * 100:.0f}%**. Can this lender keep earning that?")
 
-        st.markdown("### 🏷️ Brand & market premium")
-        n = st.columns(3)
-        n[0].metric("Market value", f"₹{rep['mcap']:,.0f} Cr")
-        n[1].metric("Premium over net worth", f"₹{rep['market_premium']:,.0f} Cr",
-                    help="What investors pay on top of the book value for brand, growth and future profits.")
-        n[2].metric("Brand / moat strength", "n/a" if rep["brand_score"] is None else f"{rep['brand_score']}/10")
-        st.caption(rep["brand_note"])
+        with t_q:
+            q1, q2 = st.columns(2)
+            q1.metric("Quality score", f"{rep['quality']}/100", rep["tier"])
+            q2.metric("Brand / moat strength", "n/a" if rep["brand_score"] is None else f"{rep['brand_score']}/10")
+            st.caption(rep["brand_note"])
+            for icon, text in rep["checks"]:
+                st.write(f"{icon} {text}")
+            if not rep["history"].empty:
+                st.markdown("**Revenue and profit (₹ Cr)**")
+                st.bar_chart(rep["history"])
 
-        st.markdown("### ✅ Is it a wonderful business?")
-        for icon, text in rep["checks"]:
-            st.write(f"{icon} {text}")
+        with t_bs:
+            st.caption("All figures in ₹ Crore. Net worth = assets minus liabilities.")
+            r1 = st.columns(3)
+            r1[0].metric("Total assets (owns)", f"{rep['total_assets']:,.0f}")
+            r1[1].metric("Total liabilities (owes)", f"{rep['total_liabilities']:,.0f}")
+            r1[2].metric("Net worth (owner's money)", f"{rep['net_worth']:,.0f}")
+            r2 = st.columns(3)
+            r2[0].metric("Debt", "n/a" if rep["debt"] != rep["debt"] else f"{rep['debt']:,.0f}")
+            r2[1].metric("Cash", "n/a" if rep["cash"] != rep["cash"] else f"{rep['cash']:,.0f}")
+            r2[2].metric("Market value", f"{rep['mcap']:,.0f}")
+            st.info(f"Investors pay **₹{rep['market_premium']:,.0f} Cr** above net worth for this company's brand, growth and future profits.")
 
-        st.markdown("### 🚪 Exit watch")
-        if rep["exit_flags"]:
-            for f in rep["exit_flags"]:
-                st.write(f"⚠️ {f}")
-        else:
-            st.success("No warning signs right now. A great business can be held for years.")
+        with t_exit:
+            if rep["exit_flags"]:
+                for f_ in rep["exit_flags"]:
+                    st.write(f"⚠️ {f_}")
+            else:
+                st.success("No warning signs right now. A great business can be held for years.")
+            if rep["is_financial"]:
+                st.markdown("""**For banks and lenders, also check on NSE:**
+- **Gross / Net NPA and Stage 2–3 loans**: bad loans can jump in one quarter and yearly data lags.
+- **Capital adequacy (CRAR / Tier-1)**: the cushion before it must raise money.
+- **Cost of funds and borrowing mix**, and **collateral or regulation risk** (for example gold prices or new RBI rules).
+- **Loan growth quality**: very fast growth can hide future losses.""")
 
-        if not rep["history"].empty:
-            st.markdown("### 📈 Revenue and profit trend")
-            st.bar_chart(rep["history"])
-        if rep["is_financial"]:
-            with st.expander("🏦 What this model cannot see for banks and lenders (check these on NSE)", expanded=True):
-                st.markdown("""
-- **Gross / Net NPA and Stage 2–3 loans**: bad loans can jump in one quarter, and the yearly data lags.
-- **Capital adequacy (CRAR / Tier-1)**: how much cushion the lender has before it must raise money.
-- **Cost of funds and borrowing mix**: a lender that borrows expensively earns less when rates move.
-- **Collateral and regulation**: for example gold price swings and new RBI rules for gold-loan lenders.
-- **Loan growth quality**: very fast growth can hide future losses.
-""")
-        st.markdown("### 🔎 Verify with official sources")
-        sym_nse = rep["symbol"].replace(".NS", "").replace(".BO", "")
-        st.markdown(f"""
+        with t_ver:
+            sym_nse = rep["symbol"].replace(".NS", "").replace(".BO", "")
+            st.markdown(f"""
 - [NSE live quote and price history](https://www.nseindia.com/get-quote/equity?symbol={sym_nse})
-- [NSE: this company's financial results filings](https://www.nseindia.com/companies-listing/corporate-filings-financial-results?symbol={sym_nse})
-- [NSE: all corporate announcements](https://www.nseindia.com/companies-listing/corporate-filings-announcements?symbol={sym_nse})
+- [NSE: financial results filings](https://www.nseindia.com/companies-listing/corporate-filings-financial-results?symbol={sym_nse})
+- [NSE: corporate announcements](https://www.nseindia.com/companies-listing/corporate-filings-announcements?symbol={sym_nse})
 - [BSE corporate announcements](https://www.bseindia.com/corporates/ann.html)
-- [SEBI enforcement orders (check for action against the company or its promoters)](https://www.sebi.gov.in/enforcement/orders.html)
-- [Screener.in (built from exchange filings)](https://www.screener.in/company/{sym_nse}/consolidated/)
+- [SEBI enforcement orders](https://www.sebi.gov.in/enforcement/orders.html) (check the company and its promoters)
+- [Screener.in](https://www.screener.in/company/{sym_nse}/consolidated/) (built from exchange filings)
 """)
-        st.caption(f"📊 Data source: Yahoo Finance, a third-party aggregator. It is NOT taken directly from NSE or SEBI. "
-                   f"Based on {rep['years_of_data']} years of annual data (latest year ended {rep['latest_fy']}). "
-                   "The company list comes from NSE. Confirm numbers on the official links above before acting. "
-                   "Research tool, not investment advice.")
+            st.caption(f"📊 Numbers come from Yahoo Finance, a third-party source, not directly from NSE or SEBI "
+                       f"({rep['years_of_data']} years of annual data, latest year ended {rep['latest_fy']}). "
+                       "The company list is NSE's. Confirm on the official links before acting. Research tool, not investment advice.")
 
 # ------------------------------------------------------------------ tab 3
 if nav == NAV[2]:
