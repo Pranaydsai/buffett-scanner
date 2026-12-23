@@ -26,7 +26,7 @@ div[data-testid="stMetric"]{background:rgba(128,128,128,.07);border:1px solid rg
 div[data-testid="stMetricLabel"] p{font-size:.8rem;opacity:.75}
 .st-key-nav div[role="radiogroup"]{gap:.4rem;flex-wrap:wrap}
 .st-key-nav label{background:rgba(128,128,128,.10);border-radius:999px;padding:.35rem .95rem;cursor:pointer;margin:0}
-.st-key-nav label > div:first-child{display:none}
+.st-key-nav label > div:first-child,.st-key-nav label > span:first-child{display:none}
 .st-key-nav label:has(input:checked){background:#1f2937}
 .st-key-nav label:has(input:checked) p{color:#fff}
 [class*="st-key-open_"] button,[class*="st-key-quick_"] button{justify-content:flex-start;text-align:left;border-radius:12px;padding:.7rem 1rem}
@@ -762,8 +762,13 @@ def _idea_label(n, i):
     legs = "/".join(f"{l['strike']:,.0f}" for l in i["legs"])
     kind = "credit" if i["net_kind"] == "credit" else "debit"
     fits = "✅" if i["lots"] >= 1 else "⚠️"
+    tl = i.get("timeline")
+    if tl and tl["eta_median"] is not None:
+        eta = f"target ≈ {tl['eta_median']:%d %b} ({tl['p_target'] * 100:.0f}%)"
+    else:
+        eta = "target unlikely in time"
     return (f"#{n}  {i['name']} · {STRAT[i['strategy']].split(' (')[0]} {legs} · {i['expiry']:%d %b} · "
-            f"{kind} ₹{i['net']:.1f} · risk {_inr(i['risk_lot'])}/lot {fits} · win chance {i['pop'] * 100:.0f}% · score {i['score']:.0f}")
+            f"{kind} ₹{i['net']:.1f} · risk {_inr(i['risk_lot'])}/lot {fits} · {eta} · score {i['score']:.0f}")
 
 
 def _open_idea(idea_id):
@@ -790,7 +795,7 @@ def render_idea(i, p):
                   "bull_call": i["target_price"] - i["entry_price"]}[i["strategy"]]
     sgn_loss = {"bull_put": i["sl_price"] - i["entry_price"], "buffett_put": i["sl_price"] - i["entry_price"],
                 "bull_call": i["entry_price"] - i["sl_price"]}[i["strategy"]]
-    t_plan, t_greeks, t_pay, t_check = st.tabs(["📋 Trade plan", "📊 Greeks", "📈 Payoff", "✅ Checklist and sources"])
+    t_plan, t_time, t_greeks, t_pay, t_check = st.tabs(["📋 Trade plan", "⏱️ Timeline", "📊 Greeks", "📈 Payoff", "✅ Checklist and sources"])
 
     with t_plan:
         verb = "receive" if i["net_kind"] == "credit" else "pay"
@@ -835,6 +840,38 @@ Loss at stop ≈ **{_inr(sgn_loss * lot)} per lot**. That usually means the stoc
         st.caption(i["margin_note"])
         st.caption(f"Estimated round-trip costs: about {_inr(i['costs'])} per lot "
                    f"({i['cost_ratio'] * 100:.0f}% of the maximum profit). Includes 0.15% STT on option sales, brokerage and exchange charges.")
+
+    with t_time:
+        tl = i.get("timeline") or bo.simulate_timeline(i)
+        if not tl:
+            st.info("Too few trading days before the time exit to estimate a timeline.")
+        else:
+            a1, a2, a3 = st.columns(3)
+            a1.metric("🎯 Chance the target is hit", f"{tl['p_target'] * 100:.0f}%")
+            a2.metric("🛑 Chance the stop-loss hits first", f"{tl['p_sl'] * 100:.0f}%")
+            a3.metric("⌛ Neither: you exit on time", f"{tl['p_none'] * 100:.0f}%")
+            if tl["eta_median"] is not None:
+                st.success(f"**Expected target date: around {tl['eta_median']:%a %d %b %Y}.** When it does get hit, it is most often "
+                           f"between **{tl['eta_q25']:%d %b}** and **{tl['eta_q75']:%d %b}**.")
+            else:
+                st.warning("In this model the target is rarely reached before your time exit. Treat this as a trade that mostly "
+                           "ends at the time exit or the stop.")
+            D = len(tl["days"])
+            picks = sorted({min(D - 1, k) for k in (2, 4, 9, 14, 19)} | {D - 1})
+            st.dataframe(pd.DataFrame([{
+                "By": f"{tl['days'][k]:%a %d %b}", "Trading days from now": k + 1,
+                "Target hit by then": f"{tl['p_target_cum'][k] * 100:.0f}%",
+                "Stop-loss hit by then": f"{tl['p_sl_cum'][k] * 100:.0f}%"} for k in picks]),
+                hide_index=True, use_container_width=True)
+            st.line_chart(pd.DataFrame({"Target hit so far": tl["p_target_cum"] * 100, "Stop-loss hit so far": tl["p_sl_cum"] * 100},
+                                       index=pd.Index(tl["days"], name="Date")))
+            st.markdown(f"**If the stock goes nowhere:** the spread would be worth about **₹{tl['flat_value']:.2f}** on "
+                        f"{i['time_exit']:%d %b}, which is **{tl['flat_pct_of_max']:+.0f}%** of the maximum profit "
+                        f"({'time decay helps you' if tl['flat_pct_of_max'] > 0 else 'time decay hurts you'}).")
+            st.caption(f"How this is estimated: {tl['n']:,} random price paths with {tl['sigma'] * 100:.0f}% volatility (average of the "
+                       "market's implied volatility and the stock's recent real volatility). The spread is re-priced each trading day, "
+                       "so time decay is included. Weekends are skipped, holidays are not. It is a model estimate, not a forecast: "
+                       "results, news and gaps can change everything.")
 
     with t_greeks:
         g = i["greeks"]
@@ -922,114 +959,142 @@ if nav == NAV[4]:
 - **Buffett put (cash-secured):** sell a put at a price where you would be happy to own the company (at or below the scanner's buy-below price). You may have to buy the shares, so it is **not** defined-risk. It is off by default.
 """)
 
-    # ---------------- 1) official data
+    # ---------------- settings
+    with st.expander("⚙️ Settings", expanded=False):
+        s1, s2 = st.columns(2)
+        capital = s1.number_input("Trading capital ₹", 50000, 100000000, 1000000, 50000)
+        risk_pct = s2.slider("Maximum loss per trade, % of capital", 0.25, 3.0, 1.0, 0.25)
+        verd = s1.multiselect("Use stocks rated", ["🟢 Buy zone", "🟡 Fair price", "🟠 Fully valued"], default=["🟢 Buy zone", "🟡 Fair price"])
+        strat_names = {"Bull put spread (credit)": "bull_put", "Bull call spread (debit)": "bull_call",
+                       "Buffett put (cash-secured, not defined-risk)": "buffett_put"}
+        picked = s2.multiselect("Strategies", list(strat_names), default=["Bull put spread (credit)", "Bull call spread (debit)"])
+        s3, s4 = st.columns(2)
+        min_oi = s3.number_input("Minimum open interest per leg (lots)", 10, 100000, 200, 50)
+        min_vol = s4.number_input("Minimum volume per leg (lots)", 1, 100000, 30, 10)
+        rate = s3.number_input("Risk-free rate % (RBI repo is 6.00% since Dec 2026)", 0.0, 15.0, 6.0, 0.25)
+        brok = s4.number_input("Brokerage per order ₹", 0.0, 200.0, 20.0, 5.0)
+        fits_only = st.checkbox("Only show trades that fit my risk budget", value=True)
+
+    # ---------------- 1) NSE's official data loads by itself
     fo = st.session_state.get("fo")
-    d1, d2 = st.columns(2)
-    if d1.button("📥 Load latest official NSE F&O data", type="primary", use_container_width=True):
+    if fo is None and not st.session_state.get("fo_err"):
         try:
-            with st.spinner("Downloading NSE's F&O bhavcopy…"):
+            with st.spinner("Loading NSE's official F&O data…"):
                 opts_, dt_, url_ = load_fo()
             fo = dict(opts=opts_, date=pd.Timestamp(dt_), src=url_, summary=bo.stock_summary(opts_))
             st.session_state["fo"] = fo
-            st.session_state.pop("opt_ideas", None)
         except Exception as e:
-            st.error(str(e))
-    up_fo = d2.file_uploader("…or upload NSE's F&O bhavcopy (.zip or .csv)", type=["zip", "csv"], key="fo_upload",
-                             label_visibility="collapsed")
-    if up_fo is not None and st.session_state.get("fo_file") != (up_fo.name, up_fo.size):
+            st.session_state["fo_err"] = str(e)
+
+    def _fo_from_upload():
+        up_ = st.session_state.get("fo_upload")
+        if up_ is None:
+            return
         try:
-            opts_ = bo.parse_bhavcopy(up_fo.getvalue())
-            fo = dict(opts=opts_, date=opts_["date"].max(), src=f"uploaded file {up_fo.name}", summary=bo.stock_summary(opts_))
-            st.session_state.update(fo=fo, fo_file=(up_fo.name, up_fo.size))
+            o_ = bo.parse_bhavcopy(up_.getvalue())
+            st.session_state["fo"] = dict(opts=o_, date=o_["date"].max(), src=f"uploaded file {up_.name}", summary=bo.stock_summary(o_))
+            st.session_state.pop("fo_err", None)
             st.session_state.pop("opt_ideas", None)
         except Exception as e:
-            st.error(f"Could not read that file: {e}")
+            st.session_state["fo_err"] = f"Could not read that file: {e}"
 
-    if not fo:
-        st.info("Load NSE's official end-of-day F&O file first. It holds every option's close price, volume, open interest, "
-                "lot size and expiry. If the download is blocked, get it from **nseindia.com → Reports → Derivatives → F&O Bhavcopy** and upload it.")
-    elif not res:
-        st.info("Scan some companies first (Scan results page). The options scanner only looks at stocks the Buffett scan has rated.")
-    else:
-        summary, opts_all = fo["summary"], fo["opts"]
-        age = (bo.ist_today() - pd.Timestamp(fo["date"]).date()).days
-        st.caption(f"📅 NSE data for **{pd.Timestamp(fo['date']):%d %b %Y}** · {len(summary)} F&O stocks · {len(opts_all):,} option contracts · source: {fo['src']}")
-        if age > 4:
-            st.warning(f"This file is {age} days old. Load the latest data before trading.")
+    if fo is None:
+        st.error(st.session_state.get("fo_err", "NSE data not loaded."))
+        st.file_uploader("Upload NSE's F&O bhavcopy (.zip or .csv)", type=["zip", "csv"], key="fo_upload", on_change=_fo_from_upload)
+        if st.button("🔄 Try the NSE download again"):
+            load_fo.clear()
+            st.session_state.pop("fo_err", None)
+            st.rerun()
+        st.stop()
 
-        fno = set(summary["symbol"])
-        in_fno = {k: r for k, r in res.items() if k.replace(".NS", "").replace(".BO", "") in fno}
-        with st.expander("⚙️ Settings", expanded=False):
-            s1, s2 = st.columns(2)
-            capital = s1.number_input("Trading capital ₹", 50000, 100000000, 1000000, 50000)
-            risk_pct = s2.slider("Maximum loss per trade, % of capital", 0.25, 3.0, 1.0, 0.25)
-            verd = s1.multiselect("Use stocks rated", ["🟢 Buy zone", "🟡 Fair price", "🟠 Fully valued"], default=["🟢 Buy zone", "🟡 Fair price"])
-            strat_names = {"Bull put spread (credit)": "bull_put", "Bull call spread (debit)": "bull_call",
-                           "Buffett put (cash-secured, not defined-risk)": "buffett_put"}
-            picked = s2.multiselect("Strategies", list(strat_names), default=["Bull put spread (credit)", "Bull call spread (debit)"])
-            s3, s4 = st.columns(2)
-            min_oi = s3.number_input("Minimum open interest per leg (lots)", 10, 100000, 200, 50)
-            min_vol = s4.number_input("Minimum volume per leg (lots)", 1, 100000, 30, 10)
-            rate = s3.number_input("Risk-free rate % (RBI repo is 6.00% since Dec 2026)", 0.0, 15.0, 6.0, 0.25)
-            brok = s4.number_input("Brokerage per order ₹", 0.0, 200.0, 20.0, 5.0)
-            fits_only = st.checkbox("Only show trades that fit my risk budget", value=True)
-        vset = {v[0] for v in verd}
-        eligible = {k: r for k, r in in_fno.items() if r["verdict"][0] in vset and r["tier"] != "Weak"}
-        m1, m2, m3 = st.columns(3)
-        m1.metric("Scanned companies", len(res))
-        m2.metric("Of these, in F&O", len(in_fno))
-        m3.metric("Eligible (rating filter)", len(eligible))
-        if not eligible:
-            st.info("None of your scanned companies is both in F&O and in the chosen rating bands. Scan more of the Nifty 500, "
-                    "or widen the ratings in Settings.")
-        else:
-            go_opt = st.button("🔎 FIND TRADES", type="primary", use_container_width=True)
-            if go_opt:
-                params = dict(capital=float(capital), risk_pct=float(risk_pct), r=rate / 100.0, min_oi=float(min_oi),
-                              min_vol=float(min_vol), strategies=tuple(strat_names[x] for x in picked), brokerage=float(brok))
-                with st.spinner("Reading volatility and building option spreads…"):
-                    def _hv(k_):
-                        try:
-                            return k_.replace(".NS", "").replace(".BO", ""), bo.hist_vol(load_prices(k_)["Close"])
-                        except Exception:
-                            return k_.replace(".NS", "").replace(".BO", ""), float("nan")
-                    with ThreadPoolExecutor(max_workers=4) as ex_:
-                        hv_map = dict(ex_.map(_hv, list(eligible)))
-                    metas = {k.replace(".NS", "").replace(".BO", ""): dict(
-                        name=r["name"], verdict=r["verdict"], tier=r["tier"], quality=r["quality"], fair=r["fair"],
-                        buy_below=r["buy_below"], exit_above=r["exit_above"]) for k, r in eligible.items()}
-                    ideas_ = bo.build_ideas(opts_all, summary, metas, hv_map, params, fo["date"])
-                for n_, it_ in enumerate(ideas_):
-                    it_["id"] = n_
-                st.session_state["opt_ideas"] = dict(ideas=ideas_, params=params, fits_only=fits_only, n_stocks=len(eligible))
-                st.session_state["opt_sel"] = None
+    summary, opts_all = fo["summary"], fo["opts"]
+    age = (bo.ist_today() - pd.Timestamp(fo["date"]).date()).days
+    cA, cB = st.columns([4, 1])
+    cA.caption(f"📅 NSE data for **{pd.Timestamp(fo['date']):%d %b %Y}** · {len(summary)} F&O stocks · "
+               f"{len(opts_all):,} option contracts · source: {fo['src']}")
+    if cB.button("🔄 Refresh", use_container_width=True):
+        load_fo.clear()
+        for k_ in ("fo", "fo_err", "opt_ideas"):
+            st.session_state.pop(k_, None)
+        st.rerun()
+    if age > 4:
+        st.warning(f"This file is {age} days old. Refresh before trading.")
 
-            state_ = st.session_state.get("opt_ideas")
-            if state_:
-                ideas_, params_ = state_["ideas"], state_["params"]
-                sel_ = st.session_state.get("opt_sel")
-                if sel_ is not None:
-                    render_idea(ideas_[sel_], params_)
-                else:
-                    shown_ = [x for x in ideas_ if x["lots"] >= 1] if fits_only else ideas_
-                    hidden_ = len(ideas_) - len(shown_)
-                    st.markdown(f"#### Trade ideas · {len(shown_)} shown from {state_['n_stocks']} stocks")
-                    if not shown_:
-                        st.info("No trades match yet. Possible reasons: no liquid strikes passed the filters, or one lot risks more than "
-                                "your risk budget. Try raising the risk limit or capital, or lower the liquidity minimums in Settings.")
-                    if hidden_ and fits_only:
-                        st.caption(f"{hidden_} more ideas are hidden because one lot risks more than your budget of "
-                                   f"{_inr(params_['capital'] * params_['risk_pct'] / 100)}. Untick the box in Settings to see them.")
-                    st.caption("✅ fits your risk budget · ⚠️ one lot risks more than your budget · tap a trade for the full plan")
-                    for n_, x in enumerate(shown_[:25], 1):
-                        st.button(_idea_label(n_, x), key=f"quick_opt_{x['id']}", on_click=_open_idea, args=(x["id"],),
-                                  use_container_width=True)
-                    if shown_:
-                        st.download_button("⬇️ Download ideas (CSV)", pd.DataFrame([{
-                            "Stock": x["name"], "Strategy": STRAT[x["strategy"]], "Expiry": x["expiry"].date(),
-                            "Legs": " / ".join(f"{l['action']} {l['strike']:g} {l['kind']}" for l in x["legs"]),
-                            "Net per share": x["net"], "Credit/Debit": x["net_kind"], "Max profit/lot": x["max_profit"] * x["lot"],
-                            "Max loss/lot": x["max_loss"] * x["lot"], "Win chance": x["pop"], "Score": x["score"],
-                            "Target spread price": x["target_price"], "Stop spread price": x["sl_price"],
-                            "Time exit": x["time_exit"].date(), "Lots for your risk": x["lots"]} for x in shown_]
-                        ).to_csv(index=False), "option_ideas.csv")
+    # ---------------- 2) rate the F&O stocks with the Buffett scanner (only the first time; results are remembered)
+    fno_syms = [bc.normalize_symbol(x) for x in summary["symbol"]]
+    todo = [x for x in fno_syms if x not in res and x not in done]
+    if todo:
+        batch_ = todo[:40]
+        bar = st.progress(0.0, text=f"Rating F&O companies with the Buffett scanner… {len(fno_syms) - len(todo)} of {len(fno_syms)} done")
+        with ThreadPoolExecutor(max_workers=4) as ex_:
+            for k_, (sym_, r_) in enumerate(zip(batch_, ex_.map(lambda x: run_one(x, cfg), batch_)), 1):
+                bar.progress(k_ / len(batch_), text=f"Rating F&O companies… {len(fno_syms) - len(todo) + k_} of {len(fno_syms)} done")
+                done.add(sym_)
+                if r_ and "error" in r_:
+                    st.session_state["errors"].append(r_["error"])
+                elif r_:
+                    st.session_state["results"][r_["symbol"]] = r_
+        st.rerun()
+
+    fno = set(summary["symbol"])
+    in_fno = {k: r for k, r in res.items() if k.replace(".NS", "").replace(".BO", "") in fno}
+    vset = {v[0] for v in verd}
+    eligible = {k: r for k, r in in_fno.items() if r["verdict"][0] in vset and r["tier"] != "Weak"}
+    m1, m2, m3 = st.columns(3)
+    m1.metric("F&O stocks rated", len(in_fno))
+    m2.metric("In your chosen rating bands", len(eligible))
+    m3.metric("Strategies on", len(picked))
+    if not eligible:
+        st.info("No F&O stock is in the rating bands you chose right now. Widen the ratings in Settings (for example add 🟠 Fully valued).")
+        st.stop()
+
+    # ---------------- 3) trade ideas are built automatically (and rebuilt when settings change)
+    sig = (str(fo["date"]), capital, risk_pct, tuple(sorted(vset)), tuple(picked), min_oi, min_vol, rate, brok, len(eligible))
+    state_ = st.session_state.get("opt_ideas")
+    if not state_ or state_.get("sig") != sig:
+        params = dict(capital=float(capital), risk_pct=float(risk_pct), r=rate / 100.0, min_oi=float(min_oi),
+                      min_vol=float(min_vol), strategies=tuple(strat_names[x] for x in picked), brokerage=float(brok))
+        with st.spinner("Building today's option trades…"):
+            def _hv(k_):
+                try:
+                    return k_.replace(".NS", "").replace(".BO", ""), bo.hist_vol(load_prices(k_)["Close"])
+                except Exception:
+                    return k_.replace(".NS", "").replace(".BO", ""), float("nan")
+            with ThreadPoolExecutor(max_workers=4) as ex_:
+                hv_map = dict(ex_.map(_hv, list(eligible)))
+            metas = {k.replace(".NS", "").replace(".BO", ""): dict(
+                name=r["name"], verdict=r["verdict"], tier=r["tier"], quality=r["quality"], fair=r["fair"],
+                buy_below=r["buy_below"], exit_above=r["exit_above"]) for k, r in eligible.items()}
+            ideas_ = bo.build_ideas(opts_all, summary, metas, hv_map, params, fo["date"])
+        for n_, it_ in enumerate(ideas_):
+            it_["id"] = n_
+        state_ = dict(ideas=ideas_, params=params, n_stocks=len(eligible), sig=sig)
+        st.session_state["opt_ideas"] = state_
+        st.session_state["opt_sel"] = None
+
+    # ---------------- 4) the ready-made list
+    ideas_, params_ = state_["ideas"], state_["params"]
+    shown_ = [x for x in ideas_ if x["lots"] >= 1] if fits_only else ideas_
+    hidden_ = len(ideas_) - len(shown_)
+    st.markdown(f"#### Today's trade ideas · {len(shown_)} from {state_['n_stocks']} stocks")
+    if not shown_:
+        st.info("No trades match right now. Either no liquid strikes passed the filters, or one lot risks more than your risk "
+                "budget. Try a higher risk limit or capital, or lower the liquidity minimums in Settings.")
+    if hidden_ and fits_only:
+        st.caption(f"{hidden_} more ideas are hidden because one lot risks more than your budget of "
+                   f"{_inr(params_['capital'] * params_['risk_pct'] / 100)}. Untick the box in Settings to see them.")
+    st.caption("✅ fits your risk budget · ⚠️ one lot risks more than your budget · 'target ≈ date (chance)' is the model's expected "
+               "target date and the chance of reaching it before the time exit · tap a trade for the full plan")
+    for n_, x in enumerate(shown_[:25], 1):
+        st.button(_idea_label(n_, x), key=f"quick_opt_{x['id']}", on_click=_open_idea, args=(x["id"],), use_container_width=True)
+    if shown_:
+        st.download_button("⬇️ Download ideas (CSV)", pd.DataFrame([{
+            "Stock": x["name"], "Strategy": STRAT[x["strategy"]], "Expiry": x["expiry"].date(),
+            "Legs": " / ".join(f"{l['action']} {l['strike']:g} {l['kind']}" for l in x["legs"]),
+            "Net per share": x["net"], "Credit/Debit": x["net_kind"], "Max profit/lot": x["max_profit"] * x["lot"],
+            "Max loss/lot": x["max_loss"] * x["lot"], "Win chance": x["pop"], "Score": x["score"],
+            "Target spread price": x["target_price"], "Stop spread price": x["sl_price"],
+            "Expected target date": (x["timeline"]["eta_median"].date() if x.get("timeline") and x["timeline"]["eta_median"] is not None else None),
+            "Chance target hit": (x["timeline"]["p_target"] if x.get("timeline") else None),
+            "Time exit": x["time_exit"].date(), "Lots for your risk": x["lots"]} for x in shown_]
+        ).to_csv(index=False), "option_ideas.csv")

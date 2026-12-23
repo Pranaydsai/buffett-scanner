@@ -21,6 +21,7 @@ from (1) the Buffett stock selection, (2) choosing the cheaper side of volatilit
 import datetime as dt
 import io
 import math
+import urllib.error
 import urllib.request
 import zipfile
 
@@ -178,7 +179,7 @@ def parse_bhavcopy(raw):
 def download_bhavcopy(max_back=8, today=None):
     """Latest available official F&O bhavcopy -> (table, trade_date, url). Raises RuntimeError if NSE blocks us."""
     today = today or ist_today()
-    errs = []
+    errs, blocked = [], 0
     for back in range(max_back + 1):
         d = today - dt.timedelta(days=back)
         if d.weekday() >= 5:
@@ -187,12 +188,19 @@ def download_bhavcopy(max_back=8, today=None):
             url = tpl.format(d=d.strftime("%Y%m%d"))
             try:
                 req = urllib.request.Request(url, headers=UA)
-                with urllib.request.urlopen(req, timeout=40) as r:
+                with urllib.request.urlopen(req, timeout=15) as r:
                     return parse_bhavcopy(r.read()), d, url
+            except urllib.error.HTTPError as e:
+                errs.append(f"{d}: HTTP {e.code}")
+                if e.code != 404:                 # 404 just means that day's file is not published (holiday / too early)
+                    blocked += 1
             except Exception as e:
                 errs.append(f"{d}: {type(e).__name__}")
-    raise RuntimeError("Could not download NSE's F&O bhavcopy (" + ", ".join(errs[:4]) + "). Download it from "
-                       "nseindia.com > Reports > Derivatives > F&O Bhavcopy and upload it here.")
+                blocked += 1
+            if blocked >= 3:
+                raise RuntimeError("NSE did not let the app download its F&O file (" + ", ".join(errs[:3]) + "). "
+                                   "Download it from nseindia.com > Reports > Derivatives > F&O Bhavcopy and upload it below.")
+    raise RuntimeError("No F&O bhavcopy found for the last few days (" + ", ".join(errs[:4]) + "). Upload the file below.")
 
 
 def stock_summary(opts):
@@ -304,6 +312,77 @@ def payoff_curve(idea, points=81):
         mid_pl.append(b * lot)
     return pd.DataFrame({"At expiry (₹ per lot)": exp_pl, "Halfway to expiry (₹ per lot, estimate)": mid_pl},
                         index=pd.Index(np.round(xs, 1), name="Stock price at that time"))
+
+
+# =============================================================================== timeline (when might the target be hit?)
+
+
+def _erf(x):
+    s_ = np.sign(x)
+    x = np.abs(x)
+    t = 1.0 / (1.0 + 0.3275911 * x)
+    y = 1.0 - (((((1.061405429 * t - 1.453152027) * t) + 1.421413741) * t - 0.284496736) * t + 0.254829592) * t * np.exp(-x * x)
+    return s_ * y
+
+
+def _ndtr(x):
+    return 0.5 * (1.0 + _erf(x / np.sqrt(2.0)))
+
+
+def bs_vec(S, K, T, r, sig, kind):
+    sd = sig * np.sqrt(T)
+    d1 = (np.log(S / K) + (r + 0.5 * sig * sig) * T) / sd
+    d2 = d1 - sd
+    if kind == "CE":
+        return S * _ndtr(d1) - K * np.exp(-r * T) * _ndtr(d2)
+    return K * np.exp(-r * T) * _ndtr(-d2) - S * _ndtr(-d1)
+
+
+def _spread_price(idea, S, T):
+    """Price of the spread: what you would pay to buy a credit spread back, or receive to sell a debit spread."""
+    val = 0.0
+    for l in idea["legs"]:
+        v = bs_vec(S, l["strike"], T, idea["r"], l["iv"], l["kind"])
+        val = val + (v if l["action"] == "BUY" else -v)
+    return val if idea["strategy"] == "bull_call" else -val
+
+
+def simulate_timeline(idea, n=3000, seed=11):
+    """Monte-Carlo estimate of WHEN the target (or the stop-loss) is touched, up to the planned time exit.
+    The stock follows a random walk with volatility = average of implied and recent real volatility; the spread is
+    re-priced every trading day with Black-Scholes, so time decay is included. Weekends are skipped (holidays are not).
+    This is a model estimate, not a forecast."""
+    days = pd.bdate_range(idea["trade_date"] + pd.Timedelta(days=1), idea["time_exit"])
+    if len(days) == 0:
+        return None
+    hv = idea.get("hv")
+    sigma = 0.5 * (idea["iv"] + hv) if hv is not None and hv == hv and hv > 0 else idea["iv"]
+    elapsed = np.array([(d - idea["trade_date"]).days for d in days], dtype=float)
+    steps = np.diff(np.concatenate([[0.0], elapsed])) / 365.0
+    rng = np.random.default_rng(seed)
+    z = rng.standard_normal((n, len(days)))
+    S = idea["S"] * np.exp(np.cumsum((idea["r"] - 0.5 * sigma ** 2) * steps + sigma * np.sqrt(steps) * z, axis=1))
+    T_rem = np.maximum(idea["T"] - elapsed / 365.0, 1.0 / 365.0)
+    price = _spread_price(idea, S, T_rem[None, :])
+    D = len(days)
+    if idea["strategy"] == "bull_call":
+        hit_t, hit_s = price >= idea["target_price"], price <= idea["sl_price"]
+    else:
+        hit_t, hit_s = price <= idea["target_price"], price >= idea["sl_price"]
+    first_t = np.where(hit_t.any(axis=1), hit_t.argmax(axis=1), D)
+    first_s = np.where(hit_s.any(axis=1), hit_s.argmax(axis=1), D)
+    win = (first_t < D) & (first_t < first_s)          # target first
+    lose = (first_s < D) & (first_s <= first_t)        # stop-loss first (it wins ties, to be cautious)
+    cum_t = np.array([(win & (first_t <= j)).mean() for j in range(D)])
+    cum_s = np.array([(lose & (first_s <= j)).mean() for j in range(D)])
+    when = first_t[win]
+    flat = float(_spread_price(idea, np.array([idea["S"]]), np.array([T_rem[-1]]))[0])
+    credit = idea["strategy"] != "bull_call"
+    flat_pct = ((idea["entry_price"] - flat) if credit else (flat - idea["entry_price"])) / idea["max_profit"] * 100.0
+    q = (lambda x: days[int(round(np.percentile(when, x)))]) if len(when) else (lambda x: None)
+    return dict(days=list(days), p_target_cum=cum_t, p_sl_cum=cum_s, p_target=float(win.mean()), p_sl=float(lose.mean()),
+                p_none=float(1 - win.mean() - lose.mean()), eta_median=q(50), eta_q25=q(25), eta_q75=q(75),
+                flat_value=flat, flat_pct_of_max=float(flat_pct), sigma=float(sigma), n=n)
 
 
 # =============================================================================== idea generation
@@ -508,7 +587,13 @@ def build_ideas(opts, summary, metas, hv_map, params=None, trade_date=None):
                 by_strategy[c["strategy"]].append(c)
         for lst in by_strategy.values():
             ideas += lst
-    return sorted(ideas, key=lambda x: -x["score"])
+    ideas = sorted(ideas, key=lambda x: -x["score"])
+    for k, it in enumerate(ideas):
+        try:
+            it["timeline"] = simulate_timeline(it) if k < p.get("timeline_top", 40) else None
+        except Exception:
+            it["timeline"] = None
+    return ideas
 
 
 # =============================================================================== live NSE bid/ask (best effort)
