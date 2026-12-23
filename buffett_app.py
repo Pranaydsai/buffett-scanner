@@ -9,6 +9,7 @@ import streamlit as st
 
 import buffett_backtest as bt
 import buffett_core as bc
+import buffett_options as bo
 import buffett_universe as uni
 import buffett_watchlist as wl
 
@@ -85,6 +86,11 @@ def load(symbol):
 @st.cache_data(ttl=12 * 3600, show_spinner=False)
 def load_prices(symbol):
     return bc.fetch_prices(symbol)
+
+
+@st.cache_data(ttl=3 * 3600, show_spinner=False)
+def load_fo():
+    return bo.download_bhavcopy()
 
 
 def run_one(sym, cfg, overrides=None):
@@ -222,7 +228,7 @@ def finder_map(res_):
     return {s_: f"{n_}  ({s_.replace('.NS', '').replace('.BO', '')})" for s_, n_ in names.items()}
 
 
-NAV = ["📋 Scan results", "🔎 Company report", "⭐ Watchlist", "📈 Backtest"]
+NAV = ["📋 Scan results", "🔎 Company report", "⭐ Watchlist", "📈 Backtest", "🎯 Options"]
 
 
 def open_report(sym):
@@ -737,3 +743,293 @@ if nav == NAV[3]:
                     st.line_chart(bt.levels_frame(px_t, bs["regimes"][row_t["_sym"]], row_t["Entry date"], row_t["Exit date"]))
                 except Exception:
                     st.caption("Price chart not available for this trade.")
+
+
+# ------------------------------------------------------------------ options
+STRAT = {"bull_put": "Bull put spread (credit)", "bull_call": "Bull call spread (debit)",
+         "buffett_put": "Buffett put (cash-secured)"}
+
+
+def _inr(x):
+    return "n/a" if x != x else f"₹{x:,.0f}"
+
+
+def _contract(i, l):
+    return f"{i['symbol']} {i['expiry']:%d-%b-%Y} {l['strike']:,.0f} {l['kind']}"
+
+
+def _idea_label(n, i):
+    legs = "/".join(f"{l['strike']:,.0f}" for l in i["legs"])
+    kind = "credit" if i["net_kind"] == "credit" else "debit"
+    fits = "✅" if i["lots"] >= 1 else "⚠️"
+    return (f"#{n}  {i['name']} · {STRAT[i['strategy']].split(' (')[0]} {legs} · {i['expiry']:%d %b} · "
+            f"{kind} ₹{i['net']:.1f} · risk {_inr(i['risk_lot'])}/lot {fits} · win chance {i['pop'] * 100:.0f}% · score {i['score']:.0f}")
+
+
+def _open_idea(idea_id):
+    st.session_state["opt_sel"] = idea_id
+    st.session_state["_scroll_top"] = True
+
+
+def render_idea(i, p):
+    lot, S = i["lot"], i["S"]
+    st.button("⬅️ Back to trade ideas", on_click=lambda: st.session_state.update(opt_sel=None))
+    st.markdown(f'<div class="hero-name">{html.escape(i["name"])}</div>', unsafe_allow_html=True)
+    st.caption(f"{STRAT[i['strategy']]} · expires {i['expiry']:%d %b %Y} ({i['dte']} days) · lot size {lot:,.0f} · "
+               f"stock ₹{S:,.1f} on {i['trade_date']:%d %b %Y}")
+    st.markdown(badge(i["verdict"]) + f"&nbsp;&nbsp;<small>Buffett scanner: quality {i['quality']}/100 · "
+                f"fair value ₹{i['fair']:,.0f} · buy below ₹{i['buy_below']:,.0f}</small>", unsafe_allow_html=True)
+
+    # --- the legs
+    st.dataframe(pd.DataFrame([{
+        "Action": l["action"], "Contract": _contract(i, l), "NSE close ₹": l["price"], "IV %": round(l["iv"] * 100, 1),
+        "Delta": round(l["delta"], 2), "Open interest (lots)": int(l["oi"]), "Volume (lots)": int(l["vol"]),
+    } for l in i["legs"]]), hide_index=True, use_container_width=True)
+
+    sgn_profit = {"bull_put": i["entry_price"] - i["target_price"], "buffett_put": i["entry_price"] - i["target_price"],
+                  "bull_call": i["target_price"] - i["entry_price"]}[i["strategy"]]
+    sgn_loss = {"bull_put": i["sl_price"] - i["entry_price"], "buffett_put": i["sl_price"] - i["entry_price"],
+                "bull_call": i["entry_price"] - i["sl_price"]}[i["strategy"]]
+    t_plan, t_greeks, t_pay, t_check = st.tabs(["📋 Trade plan", "📊 Greeks", "📈 Payoff", "✅ Checklist and sources"])
+
+    with t_plan:
+        verb = "receive" if i["net_kind"] == "credit" else "pay"
+        c1, c2, c3, c4 = st.columns(4)
+        c1.metric(f"You {verb} per lot", _inr(i["net"] * lot), f"₹{i['net']:.2f} per share")
+        c2.metric("Best case (max profit)", _inr(i["max_profit"] * lot))
+        c3.metric("Worst case (max loss)", _inr(i["max_loss"] * lot) if i["strategy"] != "buffett_put" else "Stock to ₹0")
+        c4.metric("Break-even at expiry", f"₹{i['breakeven']:,.1f}")
+        r1, r2, r3 = st.columns(3)
+        r1.metric("Win chance (market-implied)", f"{i['pop'] * 100:.0f}%",
+                  help="Risk-neutral probability of finishing above break-even. It is derived from option prices, not a forecast.")
+        r2.metric("Reward : risk" + (" (max)" if i["strategy"] != "buffett_put" else ""),
+                  "n/a" if i["rr"] != i["rr"] else f"{i['rr']:.2f} : 1")
+        r3.metric("Score", f"{i['score']:.0f}/100")
+
+        st.markdown("#### 🎯 Entry, stop-loss and target")
+        is_credit = i["net_kind"] == "credit"
+        lim = i["net"] * (0.9 if is_credit else 1.1)
+        st.markdown(f"""
+**Entry.** Place **one spread order** with both legs together (a basket), at a limit price. Reference price from NSE's close: **₹{i['net']:.2f}** {'credit' if is_credit else 'debit'}.
+{'Do not accept less than ₹%.2f credit.' % lim if is_credit else 'Do not pay more than ₹%.2f debit.' % lim} Enter only if the stock is still within ±1.5% of ₹{S:,.0f} and the live bid-ask gap on each leg is small.
+
+**Target.** {'Buy the spread back when it falls to **₹%.2f** (you keep about half the credit).' % i['target_price'] if is_credit else 'Sell the spread when it reaches **₹%.2f** (about 60%% of the maximum profit).' % i['target_price']}
+Profit at target ≈ **{_inr(sgn_profit * lot)} per lot**. This usually happens when the stock is around **₹{i['target_S']:,.0f}** (rough estimate, about 10 days from now).
+
+**Stop-loss.** {'Buy the spread back if it rises to **₹%.2f** (double the credit).' % i['sl_price'] if is_credit else 'Sell the spread if it falls to **₹%.2f** (half the debit is gone).' % i['sl_price']}
+Loss at stop ≈ **{_inr(sgn_loss * lot)} per lot**. That usually means the stock is around **₹{i['sl_S']:,.0f}** (rough estimate).
+
+**Time exit.** Close the position by **{i['time_exit']:%a %d %b %Y}** even if neither level is hit. Stock options are physically settled: an in-the-money contract held into expiry can force you to take or give delivery of shares.
+
+**Scanner exit.** Also close if the Buffett scanner turns this company 🔴 or its quality falls to Weak.
+""")
+        st.markdown("#### 💼 How many lots?")
+        budget = p["capital"] * p["risk_pct"] / 100.0
+        if i["lots"] >= 1:
+            st.success(f"Your risk budget is {_inr(budget)} ({p['risk_pct']}% of {_inr(p['capital'])}). "
+                       f"One lot risks {_inr(i['risk_lot'])}, so up to **{i['lots']} lot(s)**.")
+        else:
+            need = i["risk_lot"] / (p["risk_pct"] / 100.0)
+            st.warning(f"One lot risks {_inr(i['risk_lot'])}, more than your risk budget of {_inr(budget)}. "
+                       f"You would need about {_inr(need)} of capital at a {p['risk_pct']}% risk limit, or a narrower spread.")
+        st.caption(i["margin_note"])
+        st.caption(f"Estimated round-trip costs: about {_inr(i['costs'])} per lot "
+                   f"({i['cost_ratio'] * 100:.0f}% of the maximum profit). Includes 0.15% STT on option sales, brokerage and exchange charges.")
+
+    with t_greeks:
+        g = i["greeks"]
+        a, b, c, d = st.columns(4)
+        a.metric("Delta (₹ per ₹1 move)", f"{g['delta'] * lot:+,.0f}")
+        b.metric("Gamma (delta change per ₹1)", f"{g['gamma'] * lot:+.2f}")
+        c.metric("Theta (₹ per day)", f"{g['theta'] * lot:+,.0f}")
+        d.metric("Vega (₹ per 1% IV)", f"{g['vega'] * lot:+,.0f}")
+        ivtxt = ("n/a" if i["iv_hv"] != i["iv_hv"] else
+                 f"Implied volatility {i['iv'] * 100:.0f}% vs the stock's recent real volatility {i['hv'] * 100:.0f}% "
+                 f"({'options look expensive, which favours selling' if i['iv_hv'] > 1.1 else 'options look cheap, which favours buying' if i['iv_hv'] < 0.9 else 'fairly priced'}).")
+        st.markdown(f"""
+- **Delta:** if the stock rises ₹10, this position gains about **{_inr(g['delta'] * lot * 10)}** (loses that much if it falls ₹10).
+- **Gamma:** delta itself changes by about **{g['gamma'] * lot:+.2f}** for each ₹1 move, so profits and losses speed up as the stock moves.
+- **Theta:** with no price move, each passing day changes your value by about **{_inr(g['theta'] * lot)}**. {'Time is on your side.' if g['theta'] > 0 else 'Time is working against you.'}
+- **Vega:** if implied volatility rises 1 point, your value changes by about **{_inr(g['vega'] * lot)}**. {'You gain when volatility falls.' if g['vega'] < 0 else 'You gain when volatility rises.'}
+- {ivtxt}
+""")
+
+    with t_pay:
+        st.line_chart(bo.payoff_curve(i))
+        st.caption("Profit or loss per lot before costs, for each possible stock price. The estimate line uses Black-Scholes with today's volatility.")
+
+    with t_check:
+        st.markdown("""
+**Before you place the order**
+- Open the live option chain on your broker or NSE. The numbers here are NSE's **end-of-day** prices, with no bid or ask. Skip the trade if any leg's bid-ask gap is wide (more than about 3 to 5% of its price).
+- Check NSE announcements for a **results or board-meeting date** before expiry. Results can gap the price and collapse volatility.
+- Check your broker's **margin calculator** and confirm the **lot size** (NSE revises stock lot sizes from time to time).
+- Never add to a losing spread. Take the stop-loss.
+""")
+        if st.button("🔴 Try NSE live bid/ask for these legs", key="live_try"):
+            try:
+                live = bo.fetch_nse_live(i["symbol"], i["expiry"])
+                rows_ = []
+                for l in i["legs"]:
+                    x = live.get((l["strike"], l["kind"]), {})
+                    bid, ask = x.get("bid"), x.get("ask")
+                    mid = (bid + ask) / 2 if bid and ask else None
+                    rows_.append({"Contract": _contract(i, l), "Bid": bid, "Ask": ask, "Last": x.get("ltp"),
+                                  "Gap % of mid": round((ask - bid) / mid * 100, 1) if mid else None})
+                st.dataframe(pd.DataFrame(rows_), hide_index=True, use_container_width=True)
+            except Exception as e:
+                st.warning(str(e))
+        st.markdown(f"""
+**Official sources**
+- [NSE option chain for {i['symbol']}](https://www.nseindia.com/option-chain)
+- [NSE stock-option contract specifications](https://www.nseindia.com/products-services/equity-derivatives-individual-securities) (monthly expiry on the last Tuesday, lot sizes, strikes)
+- [NSE: securities transaction tax rates](https://www.nseindia.com/static/products-services/equity-derivatives-securities-transaction-tax)
+- [NSE: F&O reports and bhavcopy](https://www.nseindia.com/all-reports-derivatives)
+- [SEBI study on individual F&O traders (FY25–FY26)](https://www.sebi.gov.in/sebi_data/attachdocs/aug-2026/1787233601328.pdf)
+""")
+
+
+if nav == NAV[4]:
+    st.subheader("🎯 Options scanner")
+    _s_ = st.session_state.get("opt_ideas")
+    if _s_ and st.session_state.get("opt_sel") is not None:      # a trade is open: show only its plan
+        render_idea(_s_["ideas"][st.session_state["opt_sel"]], _s_["params"])
+        st.stop()
+    st.warning("⚠️ **Options are the riskiest place to look for extra return.** SEBI's FY26 study found **87.7% of individual "
+               "F&O traders lost money**, and options caused 92% of the losses. This tab only suggests **defined-risk spreads** "
+               "(plus an optional cash-secured put) on companies your Buffett scan likes, with a fixed stop-loss and position size. "
+               "That limits damage but cannot guarantee profit. Research tool, not investment advice.")
+    with st.expander("📘 Options in plain English: expiry, delta, theta, gamma, vega"):
+        st.markdown("""
+**The basics**
+- A **call** gains when the stock rises, a **put** gains when it falls. The **strike** is the agreed price, the **premium** is what the option costs, and a **lot** is the fixed quantity per contract.
+- Premium = **intrinsic value** (how far in-the-money it is) + **time value** (the chance it moves further before expiry). Time value melts to zero at expiry.
+- **Expiry:** NSE stock options are **monthly** and expire on the **last Tuesday** of the month (the previous trading day if it is a holiday). They are **physically settled**, so in-the-money contracts at expiry mean delivery of shares. That is why every plan here exits a week early.
+- **Implied volatility (IV)** is the market's guess of future movement, built into the price. **Historical volatility (HV)** is what actually happened. IV above HV means options are expensive (better to sell); IV below HV means cheap (better to buy).
+
+**The Greeks** (how the option's price reacts)
+
+| Greek | Plain meaning | How this scanner uses it |
+|---|---|---|
+| **Delta** | Rupees gained per ₹1 rise in the stock (0 to 1 for calls, 0 to −1 for puts). Also a rough chance of finishing in-the-money. | Sells puts at delta −0.12 to −0.36 (about 64–88% chance of staying out of the money). Buys calls at delta 0.50–0.72. |
+| **Gamma** | How fast delta changes. High near expiry and near the strike. | Avoids the last week, where gamma makes prices jump. |
+| **Theta** | Rupees lost (or earned if you are the seller) per day from time passing. | Credit spreads earn theta, debit spreads pay it. |
+| **Vega** | Rupees gained per 1-point rise in IV. | Sells when IV is high versus HV, buys when it is low. |
+
+**Strategies**
+- **Bull put spread (credit):** sell a put, buy a lower put. You are paid upfront and win if the stock stays above the short strike. Loss is capped at the strike gap minus the credit.
+- **Bull call spread (debit):** buy a call, sell a higher call. Cheaper than a plain call, with capped profit and a loss limited to what you paid.
+- **Buffett put (cash-secured):** sell a put at a price where you would be happy to own the company (at or below the scanner's buy-below price). You may have to buy the shares, so it is **not** defined-risk. It is off by default.
+""")
+
+    # ---------------- 1) official data
+    fo = st.session_state.get("fo")
+    d1, d2 = st.columns(2)
+    if d1.button("📥 Load latest official NSE F&O data", type="primary", use_container_width=True):
+        try:
+            with st.spinner("Downloading NSE's F&O bhavcopy…"):
+                opts_, dt_, url_ = load_fo()
+            fo = dict(opts=opts_, date=pd.Timestamp(dt_), src=url_, summary=bo.stock_summary(opts_))
+            st.session_state["fo"] = fo
+            st.session_state.pop("opt_ideas", None)
+        except Exception as e:
+            st.error(str(e))
+    up_fo = d2.file_uploader("…or upload NSE's F&O bhavcopy (.zip or .csv)", type=["zip", "csv"], key="fo_upload",
+                             label_visibility="collapsed")
+    if up_fo is not None and st.session_state.get("fo_file") != (up_fo.name, up_fo.size):
+        try:
+            opts_ = bo.parse_bhavcopy(up_fo.getvalue())
+            fo = dict(opts=opts_, date=opts_["date"].max(), src=f"uploaded file {up_fo.name}", summary=bo.stock_summary(opts_))
+            st.session_state.update(fo=fo, fo_file=(up_fo.name, up_fo.size))
+            st.session_state.pop("opt_ideas", None)
+        except Exception as e:
+            st.error(f"Could not read that file: {e}")
+
+    if not fo:
+        st.info("Load NSE's official end-of-day F&O file first. It holds every option's close price, volume, open interest, "
+                "lot size and expiry. If the download is blocked, get it from **nseindia.com → Reports → Derivatives → F&O Bhavcopy** and upload it.")
+    elif not res:
+        st.info("Scan some companies first (Scan results page). The options scanner only looks at stocks the Buffett scan has rated.")
+    else:
+        summary, opts_all = fo["summary"], fo["opts"]
+        age = (bo.ist_today() - pd.Timestamp(fo["date"]).date()).days
+        st.caption(f"📅 NSE data for **{pd.Timestamp(fo['date']):%d %b %Y}** · {len(summary)} F&O stocks · {len(opts_all):,} option contracts · source: {fo['src']}")
+        if age > 4:
+            st.warning(f"This file is {age} days old. Load the latest data before trading.")
+
+        fno = set(summary["symbol"])
+        in_fno = {k: r for k, r in res.items() if k.replace(".NS", "").replace(".BO", "") in fno}
+        with st.expander("⚙️ Settings", expanded=False):
+            s1, s2 = st.columns(2)
+            capital = s1.number_input("Trading capital ₹", 50000, 100000000, 1000000, 50000)
+            risk_pct = s2.slider("Maximum loss per trade, % of capital", 0.25, 3.0, 1.0, 0.25)
+            verd = s1.multiselect("Use stocks rated", ["🟢 Buy zone", "🟡 Fair price", "🟠 Fully valued"], default=["🟢 Buy zone", "🟡 Fair price"])
+            strat_names = {"Bull put spread (credit)": "bull_put", "Bull call spread (debit)": "bull_call",
+                           "Buffett put (cash-secured, not defined-risk)": "buffett_put"}
+            picked = s2.multiselect("Strategies", list(strat_names), default=["Bull put spread (credit)", "Bull call spread (debit)"])
+            s3, s4 = st.columns(2)
+            min_oi = s3.number_input("Minimum open interest per leg (lots)", 10, 100000, 200, 50)
+            min_vol = s4.number_input("Minimum volume per leg (lots)", 1, 100000, 30, 10)
+            rate = s3.number_input("Risk-free rate % (RBI repo is 6.00% since Dec 2026)", 0.0, 15.0, 6.0, 0.25)
+            brok = s4.number_input("Brokerage per order ₹", 0.0, 200.0, 20.0, 5.0)
+            fits_only = st.checkbox("Only show trades that fit my risk budget", value=True)
+        vset = {v[0] for v in verd}
+        eligible = {k: r for k, r in in_fno.items() if r["verdict"][0] in vset and r["tier"] != "Weak"}
+        m1, m2, m3 = st.columns(3)
+        m1.metric("Scanned companies", len(res))
+        m2.metric("Of these, in F&O", len(in_fno))
+        m3.metric("Eligible (rating filter)", len(eligible))
+        if not eligible:
+            st.info("None of your scanned companies is both in F&O and in the chosen rating bands. Scan more of the Nifty 500, "
+                    "or widen the ratings in Settings.")
+        else:
+            go_opt = st.button("🔎 FIND TRADES", type="primary", use_container_width=True)
+            if go_opt:
+                params = dict(capital=float(capital), risk_pct=float(risk_pct), r=rate / 100.0, min_oi=float(min_oi),
+                              min_vol=float(min_vol), strategies=tuple(strat_names[x] for x in picked), brokerage=float(brok))
+                with st.spinner("Reading volatility and building option spreads…"):
+                    def _hv(k_):
+                        try:
+                            return k_.replace(".NS", "").replace(".BO", ""), bo.hist_vol(load_prices(k_)["Close"])
+                        except Exception:
+                            return k_.replace(".NS", "").replace(".BO", ""), float("nan")
+                    with ThreadPoolExecutor(max_workers=4) as ex_:
+                        hv_map = dict(ex_.map(_hv, list(eligible)))
+                    metas = {k.replace(".NS", "").replace(".BO", ""): dict(
+                        name=r["name"], verdict=r["verdict"], tier=r["tier"], quality=r["quality"], fair=r["fair"],
+                        buy_below=r["buy_below"], exit_above=r["exit_above"]) for k, r in eligible.items()}
+                    ideas_ = bo.build_ideas(opts_all, summary, metas, hv_map, params, fo["date"])
+                for n_, it_ in enumerate(ideas_):
+                    it_["id"] = n_
+                st.session_state["opt_ideas"] = dict(ideas=ideas_, params=params, fits_only=fits_only, n_stocks=len(eligible))
+                st.session_state["opt_sel"] = None
+
+            state_ = st.session_state.get("opt_ideas")
+            if state_:
+                ideas_, params_ = state_["ideas"], state_["params"]
+                sel_ = st.session_state.get("opt_sel")
+                if sel_ is not None:
+                    render_idea(ideas_[sel_], params_)
+                else:
+                    shown_ = [x for x in ideas_ if x["lots"] >= 1] if fits_only else ideas_
+                    hidden_ = len(ideas_) - len(shown_)
+                    st.markdown(f"#### Trade ideas · {len(shown_)} shown from {state_['n_stocks']} stocks")
+                    if not shown_:
+                        st.info("No trades match yet. Possible reasons: no liquid strikes passed the filters, or one lot risks more than "
+                                "your risk budget. Try raising the risk limit or capital, or lower the liquidity minimums in Settings.")
+                    if hidden_ and fits_only:
+                        st.caption(f"{hidden_} more ideas are hidden because one lot risks more than your budget of "
+                                   f"{_inr(params_['capital'] * params_['risk_pct'] / 100)}. Untick the box in Settings to see them.")
+                    st.caption("✅ fits your risk budget · ⚠️ one lot risks more than your budget · tap a trade for the full plan")
+                    for n_, x in enumerate(shown_[:25], 1):
+                        st.button(_idea_label(n_, x), key=f"quick_opt_{x['id']}", on_click=_open_idea, args=(x["id"],),
+                                  use_container_width=True)
+                    if shown_:
+                        st.download_button("⬇️ Download ideas (CSV)", pd.DataFrame([{
+                            "Stock": x["name"], "Strategy": STRAT[x["strategy"]], "Expiry": x["expiry"].date(),
+                            "Legs": " / ".join(f"{l['action']} {l['strike']:g} {l['kind']}" for l in x["legs"]),
+                            "Net per share": x["net"], "Credit/Debit": x["net_kind"], "Max profit/lot": x["max_profit"] * x["lot"],
+                            "Max loss/lot": x["max_loss"] * x["lot"], "Win chance": x["pop"], "Score": x["score"],
+                            "Target spread price": x["target_price"], "Stop spread price": x["sl_price"],
+                            "Time exit": x["time_exit"].date(), "Lots for your risk": x["lots"]} for x in shown_]
+                        ).to_csv(index=False), "option_ideas.csv")

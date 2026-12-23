@@ -348,24 +348,22 @@ def _finish(idea_legs, strategy, meta, stk, S, T, r, expiry, trade_date, p, hv):
     iv_avg = float(np.mean(ivs))
     dte = (expiry - pd.Timestamp(trade_date).normalize()).days
 
+    # entry, target and stop-loss are expressed as the PRICE OF THE SPREAD (what you would pay to buy it back or
+    # receive to sell it), which is how you place the exit orders with a broker
     if strategy == "bull_put":
         credit = net
         max_profit, max_loss = credit, width - credit
         be = short_leg["strike"] - credit
         rr = credit / max_loss if max_loss > 0 else float("nan")
-        entry_value = credit                                   # spread value you sell at
-        tgt_val, sl_val = 0.5 * credit, 2.0 * credit           # buy back cheaper = profit
-        inc_t, inc_s = False, False                            # value falls as the stock rises
-        tgt_dir, sl_dir = "rises to", "falls to"
+        entry_value = credit
+        tgt_val, sl_val = 0.5 * credit, 2.0 * credit          # buy the spread back at half the credit / at double
     elif strategy == "bull_call":
         debit = -net
         max_profit, max_loss = width - debit, debit
         be = long_leg["strike"] + debit
         rr = max_profit / max_loss if max_loss > 0 else float("nan")
         entry_value = debit
-        tgt_val, sl_val = debit + 0.6 * (width - debit), 0.5 * debit
-        inc_t, inc_s = True, True
-        tgt_dir, sl_dir = "rises to", "falls to"
+        tgt_val, sl_val = debit + 0.6 * (width - debit), 0.5 * debit   # sell at 60% of max profit / at half the debit
     else:                                                      # buffett_put
         prem = net
         max_profit, max_loss = prem, short_leg["strike"] - prem
@@ -373,20 +371,12 @@ def _finish(idea_legs, strategy, meta, stk, S, T, r, expiry, trade_date, p, hv):
         rr = float("nan")
         entry_value = prem
         tgt_val, sl_val = 0.5 * prem, 2.5 * prem
-        inc_t, inc_s = False, False
-        tgt_dir, sl_dir = "rises to", "falls to"
 
     pop = prob_above(S, be, T, r, short_leg["iv"] if short_leg else iv_avg)
-    T_h = max(T - min(10, dte / 3.0) / 365.0, 1e-4)             # levels as if reached about 10 days from now
-    if strategy == "buffett_put":
-        # the 'spread' is a single short put: value = put price, so reuse the solver with the leg list
-        sign_legs = [dict(short_leg, action="BUY")]            # value of the put itself
-        tgt_S = solve_level(sign_legs, tgt_val, S, T_h, r, increasing=False)
-        sl_S = solve_level(sign_legs, sl_val, S, T_h, r, increasing=False)
-    else:
-        tgt_S = solve_level(legs, tgt_val if strategy == "bull_call" else -tgt_val, S, T_h, r, increasing=inc_t) \
-            if strategy == "bull_call" else solve_level(legs, -tgt_val, S, T_h, r, increasing=inc_t)
-        sl_S = solve_level(legs, sl_val if strategy == "bull_call" else -sl_val, S, T_h, r, increasing=inc_s)
+    T_h = max(T - min(10, dte / 3.0) / 365.0, 1e-4)             # stock levels as if reached about 10 days from now
+    sgn = 1 if strategy == "bull_call" else -1                  # value of what you HOLD: +spread (debit) or -spread (credit)
+    tgt_S = solve_level(legs, sgn * tgt_val, S, T_h, r, increasing=True)
+    sl_S = solve_level(legs, sgn * sl_val, S, T_h, r, increasing=True)
 
     time_exit = pd.Timestamp(expiry) - pd.Timedelta(days=7)
     while time_exit.weekday() >= 5:
@@ -441,7 +431,7 @@ def _finish(idea_legs, strategy, meta, stk, S, T, r, expiry, trade_date, p, hv):
         symbol=stk["symbol"], name=meta["name"], strategy=strategy, expiry=pd.Timestamp(expiry), dte=dte, S=S, T=T, r=r,
         lot=lot, legs=legs, net_kind="credit" if kind_credit else "debit", net=abs(net), width=width,
         max_profit=max_profit, max_loss=max_loss, rr=rr, pop=pop, breakeven=be, iv=iv_avg, hv=hv, iv_hv=ivhv,
-        entry_value=entry_value, target_value=tgt_val, sl_value=sl_val, target_S=tgt_S, sl_S=sl_S,
+        entry_price=entry_value, target_price=tgt_val, sl_price=sl_val, target_S=tgt_S, sl_S=sl_S,
         time_exit=time_exit, lots=lots, risk_lot=risk_lot, margin_note=margin_note, costs=costs, cost_ratio=cost_ratio,
         greeks=net_g, score=score, parts=dict(liquidity=liq, value_fit=fit, reward_risk=rr_s, win_chance=pop_s,
                                               iv_edge=edge, cost_penalty=-penalty),
